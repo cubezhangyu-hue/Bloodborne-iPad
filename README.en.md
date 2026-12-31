@@ -6,6 +6,8 @@
 
 An unofficial, experimental iPadOS compatibility project for Bloodborne. **Source and tools only. No game, keys, official artwork, saves or installable IPA are included.**
 
+**[Open the 0.11 source preview release](https://github.com/cubezhangyu-hue/Bloodborne-iPad/releases/tag/v0.11.0-preview.1)** · The Mac build, signing and simulator launch passed. Installation on a physical iPad remains unverified because the test device reached its free developer app limit.
+
 ## Install on iPad with a coding agent on your computer
 
 Open a coding agent with local terminal access on your **Mac or Windows PC** and paste this one-line request. The agent downloads the source for you.

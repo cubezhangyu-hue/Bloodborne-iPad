@@ -6,6 +6,8 @@
 
 《血源诅咒》的非官方 iPadOS 适配项目，仍在测试中。**只提供源码和工具，不含游戏、密钥、官方图片、存档或可直接安装的 IPA。**
 
+**[打开 0.11 源码预览版发布页](https://github.com/cubezhangyu-hue/Bloodborne-iPad/releases/tag/v0.11.0-preview.1)** · 本版已在 Mac 完成编译和签名，启动页通过模拟器检查。测试设备的免费开发签名名额已满，尚未完成公开版真机安装验证。
+
 ## 用电脑上的 Agent 安装到 iPad
 
 在 **Mac 或 Windows 电脑** 上打开能操作本机终端的编程 Agent，把下面这句话复制给它。Agent 会自动下载源码，无需手动下载 ZIP。
