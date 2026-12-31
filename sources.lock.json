@@ -1,0 +1,117 @@
+{
+  "ios": {
+    "url": "https://codeload.github.com/bloodborne-native/bloodborne-ios/tar.gz/2491c432c9e3ce546b37b054e18af3a15403dcff",
+    "sha256": "3aee65f7fa916500ee5e7846ed2c4efa2ed132b9b6adb9a0c4248adbfb88eb37",
+    "destination": "bloodborne-ios"
+  },
+  "base": {
+    "url": "https://codeload.github.com/bloodborne-native/bloodborne-runtime/tar.gz/54f37fb4312fc1785a6388cde3b3c61546d4e2b9",
+    "sha256": "20c4b452f1c19a2bdae5d6ee614b08573f21b9fde9987005e89eed1a430cc911",
+    "destination": "bloodborne-ios/runtime"
+  },
+  "renderer": {
+    "url": "https://codeload.github.com/bloodborne-native/bloodborne-runtime/tar.gz/d2839a27c27c731d9a0ff2f9284eb348cc3c72b1",
+    "sha256": "962be6cabe5fb80f8882c77b9bb8af35204ec2f8766c7e27900b319fd648a269",
+    "destination": "bloodborne-next/runtime"
+  },
+  "cpu": {
+    "url": "https://codeload.github.com/bloodborne-native/bbcpu/tar.gz/3f9b6c1a11d5a443ee2e556a0d1f3aec4a73f0ca",
+    "sha256": "c0e82b16e0407cb5afaa7fdc32c28a2072efef304f161865f9aa8b2eec5256bf",
+    "destination": "bloodborne-ios/runtime/bbcpu"
+  },
+  "translator": {
+    "url": "https://codeload.github.com/bloodborne-native/bloodborne-recomp/tar.gz/bc2b17231420353f8727bf94353ec3b0e62dd5cf",
+    "sha256": "767f09ba23c4ad4ed8adf6beeb50e2c1fb37e89b915f840433d94f58e1bad92e",
+    "destination": "bloodborne-ios/runtime/recomp"
+  },
+  "imgui": {
+    "url": "https://codeload.github.com/ocornut/imgui/tar.gz/f1cc2ae15e53a861a874c3034aae6798fde194ab",
+    "sha256": "f30be7f3e2136615b1848a9afb72f6dfd8a60820ddf1c1a85997bf3b722e7cfc",
+    "destination": "bloodborne-ios/runtime/gpu/third_party/imgui"
+  },
+  "fsr": {
+    "url": "https://codeload.github.com/FireBurn/FSR-Vulkan/tar.gz/c64f093404125e960813f95f1996c14780f0dd69",
+    "sha256": "a7bd487de070d1bf94b0fbaecbafcd32ca20bcc757f4827da82f522bfa59e49a",
+    "destination": "bloodborne-ios/runtime/gpu/third_party/fsr-vulkan"
+  },
+  "atrac": {
+    "url": "https://codeload.github.com/Thealexbarney/LibAtrac9/tar.gz/efca2e3af35562a09a9bb6deed90e45b4b824dc4",
+    "sha256": "84463f04d92692f14c9a77fb36fb3d521222e4acabed50d21e8cac7536158db7",
+    "destination": "bloodborne-ios/runtime/third_party/LibAtrac9"
+  },
+  "zydis": {
+    "url": "https://codeload.github.com/zyantific/zydis/tar.gz/refs/tags/v4.1.1",
+    "sha256": "45c6d4d499a1cc80780f7834747c637509777c01dca1e98c5e7c0bfaccdb1514",
+    "destination": "bloodborne-ios/runtime/deps/build/src/zydis"
+  },
+  "zycore": {
+    "url": "https://codeload.github.com/zyantific/zycore-c/tar.gz/0b2432ced0884fd152b471d97ecf0258ff4d859f",
+    "sha256": "698e4623e661db312eb9da327519f53f0a9dd7fbbfacf02159687bca62369467",
+    "destination": "bloodborne-ios/runtime/deps/build/src/zydis/dependencies/zycore"
+  },
+  "glslang": {
+    "url": "https://codeload.github.com/KhronosGroup/glslang/tar.gz/refs/tags/16.1.0",
+    "sha256": "32c605822ed63a0cdc2d24f318c3d912fa14e58573aff1d8eac0cf69f1a6b6d2",
+    "destination": "host/glslang"
+  },
+  "sdl3": {
+    "url": "https://codeload.github.com/libsdl-org/SDL/tar.gz/refs/tags/release-3.4.18",
+    "sha256": "c4b08b950bd29d83caae0ab8d884298d27046a9d30700fb42841c50992665c90",
+    "destination": "bloodborne-ios/runtime/deps/build/src/sdl3"
+  },
+  "vulkan-headers": {
+    "url": "https://codeload.github.com/KhronosGroup/Vulkan-Headers/tar.gz/refs/tags/v1.4.365",
+    "sha256": "ed832b3292cce324ebba6522fd2d3004bf1b797fa49bfbcad0b302ff23d56abc",
+    "destination": "bloodborne-ios/runtime/deps/build/src/vulkan-headers"
+  },
+  "spirv-cross": {
+    "url": "https://codeload.github.com/KhronosGroup/SPIRV-Cross/tar.gz/refs/tags/vulkan-sdk-1.4.363.0",
+    "sha256": "f708982e88b763ef5b0394ed468fc2c3628f68cdab89f2e7a946cd628c04e721",
+    "destination": "bloodborne-ios/runtime/deps/build/src/spirv-cross"
+  },
+  "fmt": {
+    "url": "https://codeload.github.com/fmtlib/fmt/tar.gz/refs/tags/12.0.0",
+    "sha256": "aa3e8fbb6a0066c03454434add1f1fc23299e85758ceec0d7d2d974431481e40",
+    "destination": "bloodborne-ios/runtime/deps/build/src/fmt"
+  },
+  "magic-enum": {
+    "url": "https://codeload.github.com/Neargye/magic_enum/tar.gz/refs/tags/v0.9.7",
+    "sha256": "b403d3dad4ef542fdc3024fa37d3a6cedb4ad33c72e31b6d9bab89dcaf69edf7",
+    "destination": "bloodborne-ios/runtime/deps/build/src/magic-enum"
+  },
+  "robin-map": {
+    "url": "https://codeload.github.com/Tessil/robin-map/tar.gz/refs/tags/v1.4.0",
+    "sha256": "7930dbf9634acfc02686d87f615c0f4f33135948130b8922331c16d90a03250c",
+    "destination": "bloodborne-ios/runtime/deps/build/src/robin-map"
+  },
+  "xbyak": {
+    "url": "https://codeload.github.com/herumi/xbyak/tar.gz/refs/tags/v7.43",
+    "sha256": "8fb0ed1ba0cc299b02aea3da84485083c9779a5c38b652640b2e331b7ca964f1",
+    "destination": "bloodborne-ios/runtime/deps/build/src/xbyak"
+  },
+  "vma": {
+    "url": "https://codeload.github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/tar.gz/refs/tags/v3.3.0",
+    "sha256": "c4f6bbe6b5a45c2eb610ca9d231158e313086d5b1a40c9922cb42b597419b14e",
+    "destination": "bloodborne-ios/runtime/deps/build/src/vma"
+  },
+  "miniz": {
+    "url": "https://codeload.github.com/richgel999/miniz/tar.gz/refs/tags/3.1.2",
+    "sha256": "98468f8924934b723276680f85238b6c78bf1f8b49b4459cc9b7214a20e2e9fb",
+    "destination": "bloodborne-ios/runtime/deps/build/src/miniz"
+  },
+  "xxhash": {
+    "url": "https://codeload.github.com/Cyan4973/xxHash/tar.gz/refs/tags/v0.8.3",
+    "sha256": "aae608dfe8213dfd05d909a57718ef82f30722c392344583d3f39050c7f29a80",
+    "destination": "bloodborne-ios/runtime/deps/build/src/xxhash"
+  },
+  "ffmpeg": {
+    "url": "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/refs/tags/n7.1.2",
+    "sha256": "8cb1bb8cfa9aeae13279b4da42ae8307ae6777456d4270f2e603c95aa08ca8ef",
+    "destination": "bloodborne-ios/runtime/deps/build/src/ffmpeg"
+  },
+  "boost": {
+    "url": "https://github.com/boostorg/boost/releases/download/boost-1.89.0/boost-1.89.0-cmake.tar.xz",
+    "sha256": "67acec02d0d118b5de9eb441f5fb707b3a1cdd884be00ca24b9a73c995511f74",
+    "destination": "bloodborne-ios/runtime/deps/build/src/boost"
+  }
+}

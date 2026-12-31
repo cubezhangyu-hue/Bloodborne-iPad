@@ -1,0 +1,3832 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Bloodborne-iPad changes to bloodborne-native/bloodborne-runtime d2839a2, 2026-12-31.
+# The changed files retain upstream notices. See NOTICE.md and licenses/RUNTIME-CREDITS.md.
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -219,6 +219,7 @@
+     # The loader: deps/ has libvulkan.1.4.365.dylib and the libvulkan.1.dylib symlink run.sh points
+     # at, and the bundle keeps both names (the file's own @rpath id is the versioned one).
+     file(GLOB BB_VULKAN_LOADER ${BB_DEPS}/lib/libvulkan.1.*.dylib)
++    if(BB_VULKAN_LOADER) # optional in this Metal-only development build
+     get_filename_component(BB_VULKAN_LOADER_NAME ${BB_VULKAN_LOADER} NAME)
+     install(FILES ${BB_DEPS}/lib/libMoltenVK.dylib ${BB_VULKAN_LOADER}
+             DESTINATION Contents/Frameworks)
+@@ -228,6 +229,7 @@
+     configure_file(install/MoltenVK_icd.json.in ${CMAKE_BINARY_DIR}/MoltenVK_icd.json @ONLY)
+     install(FILES ${CMAKE_BINARY_DIR}/MoltenVK_icd.json
+             DESTINATION Contents/Resources/game/share/vulkan/icd.d)
++    endif()
+     install(PROGRAMS run.sh DESTINATION Contents/Resources/game)
+     install(DIRECTORY scripts patches DESTINATION Contents/Resources/game USE_SOURCE_PERMISSIONS
+             PATTERN "__pycache__" EXCLUDE PATTERN "*.pyc" EXCLUDE)
+--- a/gpu/CMakeLists.txt
++++ b/gpu/CMakeLists.txt
+@@ -439,10 +439,12 @@
+ target_compile_options(thd-poll-pacing-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+ target_include_directories(thd-poll-pacing-test PRIVATE ..)
+ target_link_libraries(thd-poll-pacing-test PRIVATE Threads::Threads)
++if (NOT IOS AND (NOT DEFINED BB_NET OR BB_NET))
+ add_executable(thd-sign-in-check-test EXCLUDE_FROM_ALL ../tests/test_thd_sign_in_check.cpp)
+ target_compile_options(thd-sign-in-check-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+ target_include_directories(thd-sign-in-check-test PRIVATE .. ${CMAKE_SOURCE_DIR}/gpu/bbnet20/vendor/nlohmann ${nlohmann_json_SOURCE_DIR}/include)
+ target_link_libraries(thd-sign-in-check-test PRIVATE nlohmann_json::nlohmann_json)
++endif()
+ add_executable(thd-signal-admit-test EXCLUDE_FROM_ALL ../tests/test_thd_signal_admit.cpp)
+ target_compile_options(thd-signal-admit-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+ target_include_directories(thd-signal-admit-test PRIVATE ..)
+@@ -514,7 +516,10 @@
+ # Vulkan::UniqueImage now), translation-memory-test (BufferCopyShaderHash is gone). Their targets
+ # stay, so a repair has somewhere to start.
+ if (BUILD_TESTING)
+-    set(BBGPU_TESTS thd-score-test thd-signal-admit-test thd-poll-pacing-test thd-sign-in-check-test range-set-test image-upload-hash-test slot-vector-test handle-table-test avplayer-queue-test
++    if (TARGET thd-sign-in-check-test)
++        list(APPEND BBGPU_TESTS thd-sign-in-check-test)
++    endif()
++    list(APPEND BBGPU_TESTS thd-score-test thd-signal-admit-test thd-poll-pacing-test range-set-test image-upload-hash-test slot-vector-test handle-table-test avplayer-queue-test
+         avplayer-clock-test fixed-quad-tessellation-test motion-history-test ui-composition-test
+         cp-decoder-test settings-test trophy-queue-test upscaler-support-test)
+     foreach(test IN LISTS BBGPU_TESTS)
+--- a/gpu/shadps4/core/libraries/videoout/driver.cpp
++++ b/gpu/shadps4/core/libraries/videoout/driver.cpp
+@@ -556,7 +556,16 @@
+             return file;
+         }();
+         if (frame_log) {
+-            static const auto log_start = now;
++            static const auto log_start = [now] {
++                // One timestamp per diagnostic trace, paired with the controller replay clock.
++                struct timespec ts{};
++                clock_gettime(CLOCK_MONOTONIC, &ts);
++                const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
++                    Clock::now() - now).count();
++                const auto anchor = ts.tv_sec * 1000000ULL + ts.tv_nsec / 1000ULL - elapsed;
++                std::printf("BB Mini: frame-zero-us %llu\n", (unsigned long long)anchor);
++                return now;
++            }();
+             static u64 log_twf, log_tick, log_present, log_compiles, log_rf, log_preupload;
+             static u64 log_alloc, log_free;
+             const u64 tick = BbStats::tick_wait_ns.load(), present = BbStats::present_wait_ns.load();
+--- a/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_special.cpp
++++ b/gpu/shadps4/shader_recompiler/backend/spirv/emit_spirv_special.cpp
+@@ -254,13 +254,21 @@
+     };
+     // A vertex on a side edge only in the lower part of the screen (the subtitles): the HUD's
+     // groups moved toward the edges put some vertices on the 16:9 screen's edge by chance, which
+-    // went to the output's edge (white streaks across the HUD at 21:9). Top and bottom: corners only.
++    // went to the output's edge (white streaks across the HUD at 21:9). Keep the corner rule for the vertical edges, apart from the centre seam below.
+     const Id towards_bottom = ctx.OpSelect(f32, y_down, y, ctx.OpFNegate(f32, y));
+     const Id lower = ctx.OpFOrdGreaterThan(b1, towards_bottom, ctx.OpFMul(f32, w, ctx.Constant(f32, 0.4f)));
+     const Id corner = ctx.OpLogicalAnd(b1, out(x, ex), out(y, ey));
+     const Id snap_x = ctx.OpLogicalAnd(b1, on, ctx.OpLogicalOr(b1, corner,
+                                                                ctx.OpLogicalAnd(b1, lower, at(x, ex))));
+-    const Id snap_y = ctx.OpLogicalAnd(b1, on, corner);
++    // The lower Scaleform fill also has a near-centre vertex at the original
++    // 16:9 edge (x/w ~= 0.065). Leaving it behind exposes a gray triangle
++    // in the title and character creation screens on a tall iPad. Vertical
++    // orientation can flip per draw. Restrict the change to this narrow part
++    // of the two original screen edges; the rasterizer excludes text and masks.
++    const Id middle = ctx.OpFOrdLessThanEqual(b1, ctx.OpFAbs(f32, x),
++        ctx.OpFMul(f32, w, ctx.Constant(f32, 0.10f)));
++    const Id snap_y = ctx.OpLogicalAnd(b1, on, ctx.OpLogicalOr(b1, corner,
++        ctx.OpLogicalAnd(b1, middle, at(y, ey))));
+     // v * |w| / |v|: the output's edge on v's side.
+     const auto snap = [&](Id v, Id when) {
+         return ctx.OpSelect(f32, when, ctx.OpFDiv(f32, ctx.OpFMul(f32, v, w), ctx.OpFAbs(f32, v)), v);
+--- a/gpu/shadps4/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
++++ b/gpu/shadps4/shader_recompiler/ir/passes/flatten_extended_userdata_pass.cpp
+@@ -261,6 +261,14 @@
+ }
+ 
+ void RunSrtProgram(const u32* program, const u32* user_data, u32* flat) {
++#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) || defined(BB_SRT_TEST)
++    // Only the enhanced preset enables the shortcut. Keep the program
++    // and shader cache byte-compatible with the ordinary interpreter.
++    static const bool mini_copy=[]{
++        const char* key=std::getenv("BB_MINI_COMMANDS");
++        return key && std::strcmp(key,"2")==0;
++    }();
++#endif
+     u32* const code = const_cast<u32*>(program);
+     sigjmp_buf* const previous = runtime_fault_recover;
+     sigjmp_buf recover;
+@@ -277,6 +285,23 @@
+     for (u32 pc = 1;;) {
+         u32* const at = &code[pc++];
+         const u32 word = __atomic_load_n(at, __ATOMIC_RELAXED);
++#if defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) || defined(BB_SRT_TEST)
++        // The common straight-line case. No lookahead past the next opcode,
++        // no reading adjacent guest bytes. Each individual fault still marks
++        // only its own instruction. Do not combine, reorder, or elide loads.
++        if (mini_copy && word == OpCopyImm) {
++            const u32 offset = code[pc++] << 2;
++            u32 value;
++            faulted = at;
++            runtime_fault_recover = &recover;
++            __atomic_signal_fence(__ATOMIC_SEQ_CST);
++            std::memcpy(&value, pointer + offset, sizeof(value));
++            __atomic_signal_fence(__ATOMIC_SEQ_CST);
++            runtime_fault_recover = previous;
++            flat[code[pc++]] = value;
++            continue;
++        }
++#endif
+         const bool zeroed = (word & OpZeroed) != 0;
+         switch (word & ~OpZeroed) {
+         case OpEnd:
+--- a/gpu/shadps4/video_core/renderer_metal/mtl_device.mm
++++ b/gpu/shadps4/video_core/renderer_metal/mtl_device.mm
+@@ -2,6 +2,11 @@
+ // From Wooloomooloo2/bloodborne_mac_port (0b50589, GPL-2.0-or-later), adapted to bloodborne-runtime.
+ // bbport: Metal::Device (Metal-native renderer, spec component 1).
+ 
++#import <TargetConditionals.h>
++#import <Metal/Metal.h>
++#if TARGET_OS_IPHONE
++extern "C" void bb_mini_gpu_command(id<MTLCommandBuffer>,unsigned);
++#endif
+ #include <mach/mach_time.h>
+ #include <algorithm>
+ #include <atomic>
+@@ -120,6 +125,9 @@
+                 [blit updateFence:impl->fences[i]];
+             }
+             [blit endEncoding];
++#if TARGET_OS_IPHONE
++            bb_mini_gpu_command(prime, 4);
++#endif
+             [prime commit];
+             [prime waitUntilCompleted];
+         }
+@@ -165,6 +173,9 @@
+ 
+ void Device::CommitUntracked(void* command_buffer) {
+     TrackGpuTime(command_buffer);
++#if TARGET_OS_IPHONE
++    bb_mini_gpu_command((__bridge id<MTLCommandBuffer>)command_buffer, 4);
++#endif
+     [(__bridge id<MTLCommandBuffer>)command_buffer commit];
+ }
+ 
+@@ -257,6 +268,9 @@
+         RaiseTo(shared->gpu_tick, tick);
+         shared->gpu_tick.notify_all();
+     }];
++#if TARGET_OS_IPHONE
++    bb_mini_gpu_command(cmd, 4);
++#endif
+     [cmd commit];
+     return tick;
+ }
+--- a/gpu/shadps4/video_core/renderer_metal/mtl_frame.h
++++ b/gpu/shadps4/video_core/renderer_metal/mtl_frame.h
+@@ -46,6 +46,28 @@
+ 
+ struct Binding {
+     std::vector<Bound> elements; ///< array elements
++};
++
++// Use dense storage only for frequently used set 0 ranges. The existing key
++// map remains the authority for all other slots. A saved state copies its
++// storage mode, so a mode change is never applied to a partially filled bank.
++unsigned MiniEncoderMode();
++struct BindingBank {
++    bool local=(MiniEncoderMode() & 2u)!=0;
++    std::array<Binding,48> slots{};
++    std::unordered_map<u32, Binding> rest;
++    static constexpr u32 fastIndex(u32 k) {
++        return k < 32 ? k : k-768u < 16u ? k-768u+32u : 48u;
++    }
++    Binding& operator[](u32 k) {
++        if (local && fastIndex(k)<slots.size()) return slots[fastIndex(k)];
++        return rest[k];
++    }
++    const Binding* read(u32 k) const {
++        if (local && fastIndex(k)<slots.size()) return &slots[fastIndex(k)];
++        auto found=rest.find(k);
++        return found==rest.end()?nullptr:&found->second;
++    }
+ };
+ 
+ struct PendingPatch;
+@@ -110,7 +132,7 @@
+     bool graphics_bound{}; ///< a graphics pipeline was bound (even one without a Metal pipeline)
+     std::array<u8, 256> push{};
+     /// Push descriptors by (set << 16 | binding), per bind point.
+-    std::unordered_map<u32, Binding> graphics_bindings, compute_bindings;
++    BindingBank graphics_bindings, compute_bindings;
+ 
+     struct VertexBuffer {
+         id<MTLBuffer> buffer;
+@@ -145,7 +167,7 @@
+ struct DrawSnap {
+     std::shared_ptr<const MetalShadow::GraphicsEntry> graphics;
+     std::array<u8, 256> push{};
+-    std::unordered_map<u32, Binding> bindings;
++    BindingBank bindings;
+     std::vector<VkViewport> viewports;
+     std::vector<VkRect2D> scissors;
+     VkCullModeFlags cull_mode{};
+--- a/gpu/shadps4/video_core/renderer_metal/mtl_frame.mm
++++ b/gpu/shadps4/video_core/renderer_metal/mtl_frame.mm
+@@ -1,6 +1,11 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ // From Wooloomooloo2/bloodborne_mac_port (78b59f5, GPL-2.0-or-later), adapted to bloodborne-runtime.
+ 
++#import <TargetConditionals.h>
++#import <Metal/Metal.h>
++#if TARGET_OS_IPHONE
++extern "C" void bb_mini_gpu_command(id<MTLCommandBuffer>,unsigned);
++#endif
+ #include <dlfcn.h>
+ #include <xxhash.h>
+ #include <mach-o/dyld.h>
+@@ -27,6 +32,16 @@
+ #include "video_core/renderer_metal/vk_to_mtl.h"
+ 
+ namespace MetalFrame {
++unsigned MiniEncoderMode() {
++    static const unsigned mode=[] {
++#if TARGET_OS_IPHONE
++        const auto* v=std::getenv("BB_MINI_COMMANDS");
++        if (v && !std::strcmp(v,"2")) return 2u;
++#endif
++        return 0u;
++    }();
++    return mode;
++}
+ namespace {
+ 
+ VkDevice vk_device;
+@@ -467,7 +482,7 @@
+ /// Binds a stage's resources from the push descriptors (by the shader's binding map) and its
+ /// push constants.
+ void BindStage(Owned& o, Stage stage, const Metal::CompiledShader* shader,
+-               const std::unordered_map<u32, Binding>& bindings) {
++               const BindingBank& bindings) {
+     if (!shader) {
+         return;
+     }
+@@ -477,8 +492,7 @@
+         if (b.kind == Kind::PushConstants) {
+             continue;
+         }
+-        const auto found = bindings.find((b.set << 16) | b.binding);
+-        const Binding* binding = found == bindings.end() ? nullptr : &found->second;
++        const Binding* binding = bindings.read((b.set << 16) | b.binding);
+         for (u32 e = 0; e < b.count; ++e) {
+             const Bound* bound =
+                 binding && e < binding->elements.size() ? &binding->elements[e] : nullptr;
+@@ -913,6 +927,9 @@
+           MetalFrame::TimedRelease("temporary buffers", keep);
+         }];
+     }
++#if TARGET_OS_IPHONE
++    bb_mini_gpu_command(o.cmd, 1);
++#endif
+     [o.cmd commit];
+     o.cmd = [queue commandBufferWithUnretainedReferences];
+     o.cmd.label = @"bbport Metal path";
+@@ -940,10 +957,38 @@
+     }
+     d.borderColor = MTLSamplerBorderColor(BorderColor(vk::BorderColor(info->borderColor)).color);
+     d.normalizedCoordinates = !info->unnormalizedCoordinates;
+-    if (info->mipLodBias != 0.0f) {
+-        Log("sampler LOD bias is not applied (Metal samplers have none)");
+-    }
++    // SceneMipBias supplies log2(internalWidth / outputWidth) for material
++    // passes only. Metal 26+ can carry it on the sampler; applying another
++    // bias in MSL would sharpen the same samples twice.
++    bool biased = false;
++#if (__IPHONE_OS_VERSION_MAX_ALLOWED >= 260000) || (__MAC_OS_X_VERSION_MAX_ALLOWED >= 260000)
++    if (@available(iOS 26.0, macOS 26.0, *)) {
++        static const bool enabled = [] {
++            const auto *option = std::getenv("BB_TEX_MIP");
++            return !std::getenv("BB_MINI_VERIFY") || !option || std::strcmp(option, "0");
++        }();
++        if (enabled && info->mipLodBias != 0.f && d.normalizedCoordinates &&
++            d.mipFilter != MTLSamplerMipFilterNotMipmapped) {
++            d.lodBias = std::clamp(info->mipLodBias, -16.f, 15.984375f);
++            biased = true;
++        }
++    }
++#endif
+     id<MTLSamplerState> state = [device newSamplerStateWithDescriptor:d];
++    if (biased) {
++        if (!state) {
++#if (__IPHONE_OS_VERSION_MAX_ALLOWED >= 260000) || (__MAC_OS_X_VERSION_MAX_ALLOWED >= 260000)
++            if (@available(iOS 26.0, macOS 26.0, *)) d.lodBias = 0.f;
++#endif
++            state = [device newSamplerStateWithDescriptor:d];
++            Log("sampler creation retried without LOD bias");
++        } else {
++            Log("native Metal sampler LOD bias active");
++            if (std::getenv("BB_MINI_VERIFY") && info->mipLodBias < 0.f &&
++                d.maxAnisotropy == 4 && d.minFilter == MTLSamplerMinMagFilterLinear)
++                Log("scene sampler verified: 4x anisotropy, linear minification, negative mip bias");
++        }
++    }
+     std::scoped_lock lock{maps_mutex};
+     samplers[sampler] = state;
+ }
+--- a/gpu/shadps4/video_core/renderer_metal/mtl_present.mm
++++ b/gpu/shadps4/video_core/renderer_metal/mtl_present.mm
+@@ -2,6 +2,13 @@
+ // The render adapter's Metal presents (mtl_present.h). ARC.
+ 
+ #import <Metal/Metal.h>
++#import <TargetConditionals.h>
++#if TARGET_OS_IPHONE
++#import <MetalFX/MetalFX.h>
++#include "bbport_toggles.h"
++#import <QuartzCore/CABase.h>
++#include <cstdlib>
++#endif
+ #import <QuartzCore/CAMetalLayer.h>
+ 
+ #include <algorithm>
+@@ -12,6 +19,671 @@
+ #include "video_core/renderer_metal/mtl_frame.h"
+ #include "video_core/renderer_metal/mtl_present.h"
+ #include "video_core/renderer_metal/mtl_vk_layer.h"
++
++#if TARGET_OS_IPHONE
++#include <mach/mach.h>
++#include <sys/resource.h>
++#include <time.h>
++#include <cstdint>
++#include <atomic>
++#include <vector>
++// Only diagnostic launches open a trace file. The optional on-screen meter retains
++// a bounded sample in memory. With both off, do not register completion callbacks.
++// Record actual GPU intervals across render, split and presentation command buffers.
++// Timestamps are aligned to the same monotonic clock as the controller and frame log.
++static double MiniSeconds() {
++    struct timespec ts{};
++    clock_gettime(CLOCK_MONOTONIC,&ts);
++    return double(ts.tv_sec)+double(ts.tv_nsec)*1.e-9;
++}
++// Completion traces, meter cut points and the offline check must use the very
++// same time origin. Do not resample the difference at either end of a window.
++static double MiniGpuEpoch() {
++    static const double offset=MiniSeconds()-CACurrentMediaTime();
++    return offset;
++}
++static FILE* MiniGpuFile() {
++    static FILE* file=[]() -> FILE* {
++        const char* path=std::getenv("BB_MINI_GPU");
++        if (!path || !*path) return nullptr;
++        FILE* result=std::fopen(path,"wb");
++        if(result)std::setvbuf(result,nullptr,_IOFBF,16384);
++        return result;
++    }();
++    return file;
++}
++namespace {
++// Source of the final display pass, actual drawable height, and whether the
++// spatial pass produced a full-resolution texture. No desktop preset lookup.
++std::atomic<uint32_t> miniSurface{0};
++struct MiniMeter {
++    struct Span { double a,b; unsigned kind; };
++    std::mutex guard;
++    std::vector<Span> pending;
++    bool overflow=false;
++    double prev=0;
++    float percent=-1,ms=-1;
++    double reportSpan=0, reportBusy=0;
++    unsigned reportFrames=0;
++};
++static MiniMeter* MiniMeterIfEnabled() {
++    static MiniMeter* meter=[]() -> MiniMeter* {
++        const char* env=std::getenv("BB_MINI_METER");
++        return env && *env=='1' ? new MiniMeter : nullptr;
++    }();
++    return meter;
++}
++}
++extern "C" uint32_t bb_mini_surface() {
++    return miniSurface.load(std::memory_order_relaxed);
++}
++// On the presentation thread, summarize a complete window slightly in the past.
++// Out-of-order callbacks and overlapping queues must not count the same time twice.
++extern "C" bool bb_mini_meter(float* percent,float* ms) {
++    MiniMeter* m=MiniMeterIfEnabled(); if(!m) return false;
++    const double right=CACurrentMediaTime()-.2;
++    if(right-m->prev>=1.5 || right<m->prev){
++        const double left=m->prev;
++        m->prev=right;
++        std::vector<MiniMeter::Span> spans;
++        bool valid=left>0 && right>left && right-left<4.0;
++        {
++            std::lock_guard<std::mutex> lock(m->guard);
++            valid=valid && !m->overflow; m->overflow=false;
++            if(valid) spans=m->pending;
++            auto& v=m->pending;
++            v.erase(std::remove_if(v.begin(),v.end(),[right](auto x){return x.b<=right;}),v.end());
++        }
++        std::sort(spans.begin(),spans.end(),[](auto x,auto y){return x.a<y.a;});
++        double cursor=left,sum=0; unsigned frames=0;
++        for (const auto &x:spans) {
++            if(x.b<=left || x.a>=right) continue;
++            if(x.kind==2 && x.b<=right) ++frames;
++            sum+=std::max(0.,std::min(right,x.b)-std::max(cursor,x.a));
++            cursor=std::max(cursor,x.b);
++        }
++        m->percent=frames>=5?float(100.*sum/(right-left)):-1.f;
++        m->ms=frames>=5?float(1000.*sum/frames):-1.f;
++        if(MiniGpuFile() && frames>=5) {
++            const double offset=MiniGpuEpoch();
++            std::printf("BB Mini: meter %.9f %.9f %u %.3f %.3f\n",
++                left+offset,right+offset,frames,m->percent,m->ms);
++        } else if (!MiniGpuFile()) {
++            // Keep the short HUD window. Coalesce all consecutive valid
++            // windows for the log, including the time between HUD refreshes.
++            if(valid && frames>=5) {
++                m->reportSpan+=right-left;
++                m->reportBusy+=sum;
++                m->reportFrames+=frames;
++            }
++            if(m->reportSpan>=4.4)
++                std::printf("BB Mini: Metal sample %.3f s, %u frames, %.2f ms, %.2f%% busy\n",
++                    m->reportSpan,m->reportFrames,1000.*m->reportBusy/m->reportFrames,
++                    100.*m->reportBusy/m->reportSpan);
++            if(!valid || frames<5 || m->reportSpan>=4.4) {
++                m->reportSpan=m->reportBusy=0;
++                m->reportFrames=0;
++            }
++        }
++    }
++    *percent=m->percent;*ms=m->ms;return true;
++}
++extern "C" void bb_mini_gpu_command(id<MTLCommandBuffer> command, unsigned kind) {
++    FILE* file=MiniGpuFile();
++    MiniMeter* meter=MiniMeterIfEnabled();
++    if((!file && !meter) || !command) return;
++    const double delta=file?MiniGpuEpoch():0.;
++    const double submit=file?MiniSeconds():0.;
++    [command addCompletedHandler:^(id<MTLCommandBuffer> done){
++        const double start=done.GPUStartTime,end=done.GPUEndTime;
++        if(meter && end>start && start>0 && done.status==MTLCommandBufferStatusCompleted) {
++            std::lock_guard<std::mutex> lock(meter->guard);
++            if(meter->pending.size()<16384)meter->pending.push_back({start,end,kind});
++            else meter->overflow=true;
++        }
++        if(!file) return;
++        struct Sample {double start,end,submit,complete; uint32_t kind,status;};
++        static_assert(sizeof(Sample)==40);
++        const Sample sample={start>0?start+delta:0.,end>0?end+delta:0.,submit,MiniSeconds(),
++                             kind,(uint32_t)done.status};
++        std::fwrite(&sample,sizeof sample,1,file);
++    }];
++}
++// Account for CPU execution per thread. Use time_value_t in seconds plus microseconds
++// to avoid assumptions about the platform timebase used by THREAD_EXTENDED_INFO.
++static void MiniThreadLoad(double sample) {
++    thread_act_array_t team=nullptr;
++    mach_msg_type_number_t n=0;
++    const auto task=mach_task_self();
++    if(task_threads(task,&team,&n)!=KERN_SUCCESS) return;
++    char line[24576];size_t off=0;
++    for (unsigned i=0;i<n;++i) {
++        thread_basic_info_data_t t{};
++        thread_identifier_info_data_t id{};
++        thread_extended_info_data_t name{};
++        mach_msg_type_number_t tc=THREAD_BASIC_INFO_COUNT, ic=THREAD_IDENTIFIER_INFO_COUNT;
++        mach_msg_type_number_t nc=THREAD_EXTENDED_INFO_COUNT;
++        if (off+160<sizeof(line) &&
++            thread_info(team[i],THREAD_BASIC_INFO,(thread_info_t)&t,&tc)==KERN_SUCCESS &&
++            thread_info(team[i],THREAD_IDENTIFIER_INFO,(thread_info_t)&id,&ic)==KERN_SUCCESS) {
++            if (thread_info(team[i],THREAD_EXTENDED_INFO,(thread_info_t)&name,&nc)!=KERN_SUCCESS)
++                name.pth_name[0]=0;
++            for(char &v:name.pth_name) if(v==' '||v=='|'||v=='\r'||v=='\n')v='_';
++            const long long us=(long long)(t.user_time.seconds+t.system_time.seconds)*1000000LL+
++                t.user_time.microseconds+t.system_time.microseconds;
++            int len=std::snprintf(line+off,sizeof(line)-off,"%llu|%lld|%.63s ",
++                (unsigned long long)id.thread_id,us,name.pth_name[0]?name.pth_name:"-");
++            if (len>0 && size_t(len)<sizeof(line)-off) off+=size_t(len);
++        }
++        mach_port_deallocate(task,team[i]);
++    }
++    vm_deallocate(task,reinterpret_cast<vm_address_t>(team),n*sizeof(*team));
++    if(off) std::printf("BB Mini: threads %.6f %u %s\n",sample,n,line);
++}
++// CPU-only accounting for the local review. Records this process, never other tasks.
++#include <unistd.h>
++#include <mach/mach_time.h>
++#if __has_include(<libproc.h>)
++#include <libproc.h>
++#else
++extern "C" int proc_pid_rusage(int,int,rusage_info_t*);
++#endif
++static void MiniCPUAccounting(double now) {
++    static const double ns=[] {
++       mach_timebase_info_data_t timebase{};
++       mach_timebase_info(&timebase);
++       return double(timebase.numer)/double(timebase.denom);
++    }();
++    rusage_info_v6 self{};
++    if (proc_pid_rusage(getpid(),RUSAGE_INFO_V6,reinterpret_cast<rusage_info_t*>(&self))) {
++        static bool warned;
++        if(!warned)std::printf("BB Mini: no extended process counters (%d)\n",errno);
++        warned=true;return;
++    }
++    std::printf("BB Mini: cycles %.6f %.9f %.9f %.9f %llu %llu %llu %llu %llu %llu\n",
++        now,ns*(self.ri_user_time+self.ri_system_time)/1.e9,ns*(self.ri_user_ptime+self.ri_system_ptime)/1.e9,
++        ns*self.ri_runnable_time/1.e9,(unsigned long long)self.ri_cycles,(unsigned long long)self.ri_pcycles,
++        (unsigned long long)self.ri_instructions,(unsigned long long)self.ri_pinstructions,
++        (unsigned long long)self.ri_energy_nj,(unsigned long long)self.ri_penergy_nj);
++}
++static void MiniProcessLoad(id<MTLDevice> device) {
++    static unsigned count=0;
++    if(!MiniGpuFile() || ++count%24) return;
++    rusage usage{};
++    getrusage(RUSAGE_SELF,&usage);
++    task_vm_info_data_t memory{};
++    mach_msg_type_number_t sz=TASK_VM_INFO_COUNT;
++    bool valid=(task_info(mach_task_self(),TASK_VM_INFO,(task_info_t)&memory,&sz)==KERN_SUCCESS);
++    const double user=usage.ru_utime.tv_sec+usage.ru_utime.tv_usec/1.e6;
++    const double system=usage.ru_stime.tv_sec+usage.ru_stime.tv_usec/1.e6;
++    std::printf("BB Mini: load %.6f %.6f %.6f %llu %llu %llu %u\n",
++        MiniSeconds(),user,system,valid?(unsigned long long)memory.phys_footprint:0ull,
++        (unsigned long long)device.currentAllocatedSize,valid?(unsigned long long)memory.resident_size:0ull,
++        count);
++    MiniCPUAccounting(MiniSeconds());
++    if (count%72==0) MiniThreadLoad(MiniSeconds());
++    if (count%120==0) std::fflush(MiniGpuFile());
++}
++#endif
++
++static id<CAMetalDrawable> MiniDrawable(CAMetalLayer* l){return [l nextDrawable];}
++
++#if TARGET_OS_IPHONE
++#include "bbport_metalfx.h"
++#include <array>
++#include <cmath>
++#include <atomic>
++#include <cstring>
++namespace {
++// A bounded set of snapshots, associated with the actual present image. Recording
++// and presentation can overlap. All GPU reads/writes share the renderer's single
++// queue. A stale or unmatched snapshot must never be shown.
++static bool MiniFIEnabled() {
++    static const bool enabled=[]{
++        const char* key=std::getenv("BB_MINI_FRAMEGEN");
++        if (@available(iOS 26.0,*)) return key && *key=='1';
++        return false;
++    }();
++    return enabled;
++}
++struct MiniView {
++    id<MTLTexture> base=nil, motion=nil, depth=nil;
++    id<MTLTexture> waitingForColor=nil;
++    id<MTLCommandQueue> queue=nil;
++    void* match=nullptr;
++    unsigned long long order=0;
++    BbMetalFx::Frame meta{};
++    double capture=0;
++};
++struct MiniFrames {
++    std::mutex lock;
++    std::array<MiniView,4> slots{};
++    MiniView* pending=nullptr;
++    unsigned long long tick=0, last=0;
++    id<MTLTexture> previous=nil,generated=nil;
++    id<MTLFXFrameInterpolator> fi=nil;
++    id<MTLComputePipelineState> convert=nil;
++    id<MTLRenderPipelineState> resolve=nil;
++    bool useSeparate=false;
++    bool failed=false;
++    double previousTime=0.;
++    unsigned rounds=0;
++};
++static MiniFrames& MiniInFlight(){
++    static auto *state=new MiniFrames;
++    return *state;
++}
++static bool MiniTexture(id<MTLDevice> d,id<MTLTexture> __strong& t,MTLPixelFormat fmt,
++        NSUInteger w,NSUInteger h,MTLTextureUsage usage=MTLTextureUsageShaderRead) {
++    if(t && t.width==w && t.height==h && t.pixelFormat==fmt && (usage&t.usage)==usage) return true;
++    auto* desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
++    desc.storageMode=MTLStorageModePrivate;
++    desc.usage=usage;
++    t=[d newTextureWithDescriptor:desc];
++    return t!=nil;
++}
++static constexpr const char* MiniConvertSource=R"(
++#include <metal_stdlib>
++using namespace metal;
++kernel void stage_color(texture2d<half,access::read> a [[texture(0)]],
++                        texture2d<half,access::write> b [[texture(1)]],
++                        constant uint& swap [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
++    if(p.x>=b.get_width() || p.y>=b.get_height()) return;
++    half4 c=a.read(p);
++    b.write(half4(swap?c.bgr:c.rgb,1.h),p);
++}
++)";
++// A single draw resolves the tonemapped FP16 image into the game's UI target
++// and an identical, HUD-free copy for the interpolator. No RGBA32F round trip.
++// Keep both in the correct component order. A sharpening difference between
++// the two would otherwise look like UI to the composited-UI interpolator.
++static constexpr const char* MiniResolveSource=R"(
++#include <metal_stdlib>
++using namespace metal;
++struct ResolveOut { half4 ui [[color(0)]]; half4 clean [[color(1)]]; };
++vertex float4 fullscreen(uint i [[vertex_id]]) {
++    return float4(i==1?3.f:-1.f,i==2?3.f:-1.f,0.f,1.f);
++}
++fragment ResolveOut resolve(float4 pos [[position]],
++                            texture2d<half,access::read> src [[texture(0)]],
++                            constant float2& controls [[buffer(0)]]) {
++    uint2 p=uint2(pos.xy);
++    uint2 hi=uint2(src.get_width()-1,src.get_height()-1);
++    half3 c=saturate(src.read(p).rgb);
++    if (controls.x>0.f || controls.y>0.f) {
++        half3 a=saturate(src.read(uint2(max(1u,p.x)-1,p.y)).rgb);
++        half3 b=saturate(src.read(uint2(min(hi.x,p.x+1),p.y)).rgb);
++        half3 d=saturate(src.read(uint2(p.x,max(1u,p.y)-1)).rgb);
++        half3 e=saturate(src.read(uint2(p.x,min(hi.y,p.y+1))).rgb);
++        const half3 y=half3(.25h,.5h,.25h);
++        half3 low=min(min(a,b),min(d,e)),high=max(max(a,b),max(d,e));
++        half range=dot(max(high,c)-min(low,c),y);
++        // Suppress halos at high-contrast silhouettes and amplify resolved
++        // mid-frequency detail without sharpening the game's UI or text.
++        half gain=half(controls.x)*(.72h-.50h*smoothstep(.04h,.29h,range));
++        half3 delta=(c-(a+b+d+e)*.25h)*gain;
++        half3 bound=min(half3(.021h),(high-low)*.17h);
++        half3 enhanced=saturate(c+clamp(delta,-bound,bound));
++        if (controls.y>0.f) {
++            half x=abs(dot(a-b,y)),v=abs(dot(d-e,y));
++            half3 along=x>v?(d+e)*.5h:(a+b)*.5h;
++            if(controls.y>.5f){
++                // Distinguish axis-aligned edges from staircase corners. Both
++                // directional differences are strong at a corner. On a line,
++                // take the tangent taps so flat and straight edges stay sharp.
++                half3 average=(a+b+d+e)*.25h;
++                half inv=1.h/max(range,.015h);
++                half side=saturate(min(x,v)*inv);
++                half turn=smoothstep(.14h,.69h,side);
++                half isolated=smoothstep(.55h,.94h,abs(dot(c-average,y))*inv);
++                half mask=smoothstep(.025h,.13h,range);
++                // A one-pixel line can have identical opposing taps. Choose
++                // the tangent from distances to the centre to preserve both
++                // horizontal and vertical rails instead of preferring one.
++                half hCost=dot(abs(c-a)+abs(c-b),y);
++                half vCost=dot(abs(c-d)+abs(c-e),y);
++                half favorV=smoothstep(-.20h,.20h,(hCost-vCost)*inv);
++                half3 tangent=mix(a+b,d+e,favorV)*.5h;
++                half3 target=mix(tangent,average,max(turn,isolated));
++                enhanced=mix(enhanced,c,mask*(1.h-turn));
++                // Give a hard staircase corner more coverage, but keep the
++                // filter weak on small luminance fluctuations in fine textures.
++                // The same five samples also expose partial edge coverage.
++                half tone=min(dot(c-min(low,c),y),dot(max(high,c)-c,y))*inv;
++                half strength=.14h+.31h*smoothstep(.01h,.12h,tone);
++                strength=mix(strength,.50h,smoothstep(.90h,.995h,side));
++                half weight=smoothstep(.024h,.086h,range)*
++                    mix(.15h,strength,smoothstep(.44h,.68h,side));
++                enhanced+=clamp((target-enhanced)*weight,half3(-.195h),half3(.195h));
++            } else {
++                half edge=smoothstep(.065h,.22h,range);
++                half stop=1.h-smoothstep(.08h,.32h,min(x,v));
++                enhanced=mix(enhanced,along,half(controls.y)*edge*stop);
++            }
++        }
++        c=enhanced;
++    }
++    ResolveOut result;
++    result.ui=half4(c,1.h);result.clean=half4(c.bgr,1.h);
++    return result;
++}
++)";
++static int MiniResolveMode(){
++    static const int mode=[]{
++        if(!MiniFIEnabled())return 0;
++        // Shared MetalFX resolve at the detailed and intermediate output sizes.
++        // Developer replays can measure the old two-pass and unfiltered paths.
++        if(std::getenv("BB_MINI_VERIFY")){
++            const auto* value=std::getenv("BB_TEX_FX");
++            if(value && !std::strcmp(value,"old"))return 0;
++            if(value && !std::strcmp(value,"fuse"))return 1;
++            if(value && !std::strcmp(value,"smooth"))return 2;
++        }
++        return 3;
++    }();
++    return mode;
++}
++static bool MiniResolveReady(MiniFrames& s,id<MTLDevice> device){
++    if(!MiniResolveMode() || s.useSeparate)return false;
++    if(s.resolve)return true;
++    NSError *error=nil;
++    auto library=[device newLibraryWithSource:@(MiniResolveSource) options:nil error:&error];
++    if(library){
++        auto desc=[MTLRenderPipelineDescriptor new];
++        desc.vertexFunction=[library newFunctionWithName:@"fullscreen"];
++        desc.fragmentFunction=[library newFunctionWithName:@"resolve"];
++        desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
++        desc.colorAttachments[1].pixelFormat=MTLPixelFormatBGRA8Unorm;
++        s.resolve=[device newRenderPipelineStateWithDescriptor:desc error:&error];
++    }
++    if(!s.resolve){
++        std::printf("BB Mini: resolve unavailable %s\n",error.localizedDescription.UTF8String?:"pipeline");
++        s.useSeparate=true;
++    }
++    return s.resolve!=nil;
++}
++static void MiniDrop(MiniFrames& s,const char* why) {
++    if(!s.failed)std::printf("BB Mini: frame interpolation unavailable (%s)\n",why);
++    s.failed=true;s.previous=nil;s.pending=nullptr;
++}
++} // namespace
++void MiniStageInterpolation(id<MTLCommandBuffer> cmd,id<MTLTexture> base,id<MTLTexture> depth,
++        id<MTLTexture> motion,const BbMetalFx::Config& cfg,const BbMetalFx::Frame& meta) {
++    if(!MiniFIEnabled())return;
++    auto& s=MiniInFlight();
++    std::scoped_lock guard{s.lock};
++    if(s.failed)return;
++    s.pending=nullptr;
++    const unsigned w=cfg.in_width,h=cfg.in_height,ow=cfg.out_width,oh=cfg.out_height;
++    // Metal aligns the 1158-pixel scene to 1160. Keep larger allocations
++    // confined to the mini panel and the explicit scene sizes.
++    const bool miniPanel=((ow==2316 && oh==1512) || (ow==1654 && oh==1080)) &&
++        ((w==772 && h==504) || ((w==1158 || w==1160) && h==756) ||
++         (w==1360 && h==888) || (w==1544 && h==1008));
++    if(!base || !depth || !motion || depth.width<w || depth.height<h || motion.width<w ||
++       motion.height<h || base.width!=ow || base.height!=oh || ow>2316 || oh>1512 ||
++       (ow*oh>2000000u && !miniPanel && !std::getenv("BB_MINI_VERIFY")))return;
++    id<MTLDevice> device=cmd.device;
++    if(!s.convert){
++        NSError* e=nil;
++        auto lib=[device newLibraryWithSource:@(MiniConvertSource) options:nil error:&e];
++        if(lib)s.convert=[device newComputePipelineStateWithFunction:[lib newFunctionWithName:@"stage_color"] error:&e];
++        if(!s.convert){MiniDrop(s,e.localizedDescription.UTF8String?:"stage pipeline");return;}
++    }
++    MiniView* slot=nullptr;
++    for(auto& v:s.slots) {
++        if(v.match || (s.previous && v.base==s.previous))continue;
++        if(!slot || v.order<slot->order)slot=&v;
++    }
++    if(!slot)return;
++    MiniView& v=*slot;
++    static const bool sharedHybrid=[]{
++        const char *value=std::getenv("BB_MINI_HYBRID_DETAIL");
++        return value && !std::strcmp(value,"1");
++    }();
++    const bool intermediate=sharedHybrid && w<=ow && h<=oh &&
++        ow==1544 && oh==1008;
++    const bool combined=(miniPanel || intermediate) && MiniResolveReady(s,device);
++    auto usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite;
++    if(combined)usage|=MTLTextureUsageRenderTarget;
++    if(!MiniTexture(device,v.base,MTLPixelFormatBGRA8Unorm,ow,oh,MTLTextureUsage(usage)) ||
++       !MiniTexture(device,v.depth,depth.pixelFormat,w,h) ||
++       !MiniTexture(device,v.motion,motion.pixelFormat,w,h)) {MiniDrop(s,"snapshot allocation");return;}
++    // Color is the tonemapped, UI-free MetalFX output. Respect the console
++    // display's component order when interpreting the final presentation.
++    const unsigned swap=1u;
++    v.waitingForColor=combined?base:nil;
++    if(!combined){
++        auto stage=[cmd computeCommandEncoder];
++        [stage setComputePipelineState:s.convert];
++        [stage setTexture:base atIndex:0];[stage setTexture:v.base atIndex:1];
++        [stage setBytes:&swap length:sizeof(swap) atIndex:0];
++        [stage dispatchThreads:MTLSizeMake(ow,oh,1) threadsPerThreadgroup:MTLSizeMake(16,8,1)];
++        [stage endEncoding];
++    }
++    auto blit=[cmd blitCommandEncoder];
++    auto copy=[&](id<MTLTexture> from,id<MTLTexture> to) {
++        [blit copyFromTexture:from sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
++                   sourceSize:MTLSizeMake(w,h,1) toTexture:to destinationSlice:0
++              destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
++    };
++    copy(motion,v.motion);copy(depth,v.depth);
++    [blit endEncoding];
++    v.order=++s.tick;v.meta=meta;v.capture=CACurrentMediaTime();v.queue=cmd.commandQueue;
++    s.pending=slot;
++    if(v.order==1)std::printf("BB Mini: FI stage %ux%u %ux%u formats %lu %lu %lu swap %u\n",
++        w,h,ow,oh,(unsigned long)base.pixelFormat,(unsigned long)depth.pixelFormat,(unsigned long)motion.pixelFormat,swap);
++}
++bool MiniResolvePanel(void* command,void* source,void* target,float sharpness) {
++    if(!MiniResolveMode())return false;
++    auto& s=MiniInFlight();
++    std::scoped_lock guard{s.lock};
++    MiniView* v=s.pending;
++    if(!v || !v->waitingForColor || s.failed || s.useSeparate || !s.resolve)return false;
++    auto cmd=(__bridge id<MTLCommandBuffer>)MetalLayer::MetalCommandBuffer(command);
++    auto base=(__bridge id<MTLTexture>)MetalLayer::MetalImageTexture(source);
++    auto ui=(__bridge id<MTLTexture>)MetalLayer::MetalImageTexture(target);
++    if(!cmd || cmd.commandQueue!=v->queue || base!=v->waitingForColor ||
++       !ui || ui.width!=v->base.width || ui.height!=v->base.height ||
++       ui.pixelFormat!=MTLPixelFormatRGBA8Unorm || ui.sampleCount!=1 || !(ui.usage&MTLTextureUsageRenderTarget)){
++        s.useSeparate=true;
++        std::printf("BB Mini: resolve skipped %lu %lu %lu fmt %lu flags %lu\n",
++           (unsigned long)base.pixelFormat,(unsigned long)ui.width,(unsigned long)ui.height,
++           (unsigned long)ui.pixelFormat,(unsigned long)ui.usage);
++        return false;
++    }
++    auto rp=[MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture=ui;
++    rp.colorAttachments[1].texture=v->base;
++    for(NSUInteger i=0;i<2;i++){
++        rp.colorAttachments[i].loadAction=MTLLoadActionDontCare;
++        rp.colorAttachments[i].storeAction=MTLStoreActionStore;
++    }
++    auto enc=[cmd renderCommandEncoderWithDescriptor:rp];
++    if(!enc){s.useSeparate=true;return false;}
++    enc.label=@"Resolve clean and composited MetalFX scene";
++    float controls[2]={std::clamp(sharpness,0.f,2.f),MiniResolveMode()==3?.80f:MiniResolveMode()==2?.24f:0.f};
++    [enc setRenderPipelineState:s.resolve];
++    [enc setFragmentTexture:base atIndex:0];
++    [enc setFragmentBytes:controls length:sizeof(controls) atIndex:0];
++    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [enc endEncoding];
++    v->waitingForColor=nil;
++    if(v->order==1)std::printf("BB Mini: panel resolve %d sharp %.2f edge %.2f\n",
++                             MiniResolveMode(),controls[0],controls[1]);
++    return true;
++}
++void MiniTagInterpolation(void* output,bool upscaled) {
++    if(!MiniFIEnabled())return;
++    auto& s=MiniInFlight();
++    std::scoped_lock guard{s.lock};
++    for(auto& v:s.slots)if(v.match==output)v.match=nullptr;
++    if(s.pending && upscaled && !s.pending->waitingForColor)s.pending->match=output;
++    if(s.pending && s.pending->waitingForColor){
++        s.pending->waitingForColor=nil;
++        s.useSeparate=true; // do not seed a new history from unwritten pixels
++    }
++    if(s.tick==1 && s.pending)std::printf("BB Mini: FI staged a scene for scaled=%d\n",int(upscaled));
++    s.pending=nullptr;
++}
++namespace {
++struct MiniPanelRates {
++    std::mutex lock;
++    double begin=0, end=0;
++    unsigned full=0,mid=0;
++    float real=-1.f,generated=-1.f;
++    double first=0,maxGap=0;
++    unsigned game=0,extra=0,longGaps=0,slowGaps=0;
++};
++static MiniPanelRates& MiniPanel(){
++    static MiniPanelRates* p=new MiniPanelRates;
++    return *p;
++}
++static void MiniDisplayed(double now,bool mid){
++    auto& m=MiniPanel();
++    std::scoped_lock guard{m.lock};
++    if(now<=m.end)return;
++    if(MiniMeterIfEnabled() && !MiniGpuFile()){
++        if(!m.first || now-m.end>2.){
++            m.first=now; m.game=m.extra=m.longGaps=m.slowGaps=0; m.maxGap=0;
++        }else{
++            const auto gap=(now-m.end)*1000.;
++            m.maxGap=std::max(m.maxGap,gap);
++            if(gap>=25.)++m.slowGaps;
++            if(gap>=41.667)++m.longGaps;
++            if(mid)++m.extra;else ++m.game;
++            if(!mid && now-m.first>=5.){
++                std::printf("BB Mini: Panel sample %.3f s, %u real, %u generated, %u long, max %.2f ms, %u >=25ms\n",
++                    now-m.first,m.game,m.extra,m.longGaps,m.maxGap,m.slowGaps);
++                m.first=now;m.game=m.extra=m.longGaps=m.slowGaps=0;m.maxGap=0;
++            }
++        }
++    }
++    if(now>m.end+.25){
++        m.begin=m.end=now;m.full=m.mid=0;m.real=m.generated=-1.f;return;
++    }
++    m.end=now;
++    if(mid)++m.mid;else ++m.full;
++    if(!mid && now-m.begin>=.99){
++        m.real=m.full/(now-m.begin);m.generated=m.mid/(now-m.begin);
++        m.begin=now;m.full=m.mid=0;
++    }
++}
++}
++extern "C" bool bb_mini_display(float* real,float* generated){
++    if(!MiniFIEnabled())return false;
++    auto& m=MiniPanel();
++    std::scoped_lock guard{m.lock};
++    *real=m.real;*generated=m.generated;
++    return true;
++}
++namespace {
++static void MiniFIGrab(id<MTLCommandBuffer> cmd,id<MTLTexture> real,id<MTLTexture> mid,id<MTLTexture> clean) {
++    // Development build only. Read complete consecutive frames, at a known turn
++    // in the controller replay. These readbacks are never used in timing trials.
++    static const char* root=std::getenv("BB_MINI_VERIFY")?std::getenv("BB_MINI_FG_SHOTS"):nullptr;
++    static int count=0;
++    if(!root || count==2)return;
++    static NSString* folder=@(root);
++    if(!count && access([folder stringByAppendingPathComponent:@"take"].fileSystemRepresentation,F_OK)!=0)return;
++    const NSUInteger w=real.width,h=real.height,row=w*4,bytes=row*h;
++    if((bytes>7900000 && !(w==2316 && h==1512)) || real.pixelFormat!=MTLPixelFormatBGRA8Unorm ||
++       !mid || mid.width!=w || mid.height!=h || mid.framebufferOnly || mid.pixelFormat!=real.pixelFormat ||
++       !clean || clean.width!=w || clean.height!=h || clean.pixelFormat!=real.pixelFormat)return;
++    const int index=count++,n=index?3:1;
++    auto buffer=[cmd.device newBufferWithLength:bytes*n options:MTLResourceStorageModeShared];
++    if(!buffer)return;
++    auto copy=[cmd blitCommandEncoder];
++    for(int i=0;i<n;i++) {
++        id<MTLTexture> t=i==0?real:(i==1?mid:clean);
++        [copy copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
++                sourceSize:MTLSizeMake(w,h,1) toBuffer:buffer destinationOffset:bytes*i
++                destinationBytesPerRow:row destinationBytesPerImage:bytes];
++    }
++    [copy endEncoding];
++    std::printf("BB Mini: FI capture %d %lu %lu %.6f sequence %llu\n",index,(unsigned long)w,(unsigned long)h,MiniSeconds(),(unsigned long long)MiniInFlight().last);
++    NSString* path=[folder stringByAppendingPathComponent:index?@"pair":@"prior"];
++    [cmd addCompletedHandler:^(id<MTLCommandBuffer> f) {
++        if(f.status!=MTLCommandBufferStatusCompleted)return;
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
++            NSData* data=[NSData dataWithBytesNoCopy:buffer.contents length:buffer.length freeWhenDone:NO];
++            [data writeToFile:path atomically:YES];
++        });
++    }];
++}
++static id<MTLTexture> MiniGenerate(id<MTLCommandBuffer> cmd,void* key,id<MTLTexture> frame) {
++    if(!MiniFIEnabled() || !cmd || !frame)return nil;
++    auto& s=MiniInFlight();
++    std::scoped_lock guard{s.lock};
++    if(s.failed)return nil;
++    MiniView* found=nullptr;
++    for(auto& v:s.slots)if(v.match==key){found=&v;v.match=nullptr;break;}
++    if(!found){s.previous=nil;return nil;}
++    auto& v=*found;
++    if(v.order<=s.last || v.base.width!=frame.width || v.base.height!=frame.height || v.queue!=cmd.commandQueue){
++        if(!s.last)std::printf("BB Mini: FI unmatched %lu %lu queue agrees %d\n",(unsigned long)frame.width,(unsigned long)frame.height,v.queue==cmd.commandQueue);
++        s.previous=nil;return nil;
++    }
++    if(@available(iOS 26.0,*)){
++        auto d=cmd.device;
++        if(!s.fi || s.fi.outputWidth!=frame.width || s.fi.outputHeight!=frame.height ||
++           s.fi.inputWidth!=v.depth.width || s.fi.inputHeight!=v.depth.height || s.fi.uiTextureFormat!=frame.pixelFormat){
++            if(![MTLFXFrameInterpolatorDescriptor supportsDevice:d]){MiniDrop(s,"hardware");return nil;}
++            auto* desc=[MTLFXFrameInterpolatorDescriptor new];
++            desc.inputWidth=v.depth.width;desc.inputHeight=v.depth.height;
++            desc.outputWidth=frame.width;desc.outputHeight=frame.height;
++            desc.colorTextureFormat=v.base.pixelFormat;
++            desc.outputTextureFormat=v.base.pixelFormat;
++            desc.motionTextureFormat=v.motion.pixelFormat;
++            desc.depthTextureFormat=v.depth.pixelFormat;
++            desc.uiTextureFormat=frame.pixelFormat;
++            std::printf("BB Mini: FI setup %lux%lu -> %lux%lu color %lu UI %lu\n",
++                (unsigned long)desc.inputWidth,(unsigned long)desc.inputHeight,(unsigned long)frame.width,
++                (unsigned long)frame.height,(unsigned long)v.base.pixelFormat,(unsigned long)frame.pixelFormat);
++            s.fi=[desc newFrameInterpolatorWithDevice:d];
++            if(!s.fi || !MiniTexture(d,s.generated,v.base.pixelFormat,frame.width,frame.height,
++                                  MTLTextureUsageShaderRead|s.fi.outputTextureUsage)){
++                MiniDrop(s,"descriptor or output");return nil;
++            }
++            s.previous=nil;
++            std::printf("BB Mini: FI usage requirements %lu %lu %lu %lu output %lu UI actual %lu\n",
++              (unsigned long)s.fi.colorTextureUsage,(unsigned long)s.fi.depthTextureUsage,
++              (unsigned long)s.fi.motionTextureUsage,(unsigned long)s.fi.uiTextureUsage,
++              (unsigned long)s.fi.outputTextureUsage,(unsigned long)frame.usage);
++        }
++        auto f=s.fi;
++        if((v.base.usage&f.colorTextureUsage)!=f.colorTextureUsage ||
++           (v.depth.usage&f.depthTextureUsage)!=f.depthTextureUsage ||
++           (v.motion.usage&f.motionTextureUsage)!=f.motionTextureUsage ||
++           (frame.usage&f.uiTextureUsage)!=f.uiTextureUsage){
++            MiniDrop(s,"source usage"); return nil;
++        }
++        const double dt=v.capture-s.previousTime;
++        const bool reset=v.meta.reset || !s.previous || dt<.004 || dt>.068 || s.last+1!=v.order;
++        const float fov=v.meta.fov_radians*57.29577951f;
++        f.nearPlane=v.meta.near_plane>0.0001f && v.meta.near_plane<100.f?v.meta.near_plane:0.1f;
++        f.farPlane=3000.f;
++        f.fieldOfView=fov>1.f && fov<178.f?fov:60.f; // MetalFX expects degrees
++        f.aspectRatio=float(frame.width)/float(frame.height);
++        f.motionVectorScaleX=v.meta.motion_scale_x;f.motionVectorScaleY=v.meta.motion_scale_y;
++        f.jitterOffsetX=v.meta.jitter_x;f.jitterOffsetY=v.meta.jitter_y;
++        f.depthReversed=v.meta.depth_reversed;
++        f.deltaTime=reset?1.f/30.f:float(dt);
++        f.shouldResetHistory=reset;
++        f.prevColorTexture=reset?v.base:s.previous;f.colorTexture=v.base;
++        f.motionTexture=v.motion;f.depthTexture=v.depth;
++        f.uiTexture=frame;f.uiTextureComposited=YES;f.outputTexture=s.generated;
++        [f encodeToCommandBuffer:cmd];
++        s.previous=v.base;s.previousTime=v.capture;s.last=v.order;
++        if(s.rounds++%180==0)std::printf("BB Mini: FI encoded #%u dt %.3f ms near %.3f fov %.1f reset %d\n",
++             s.rounds,1000.f*f.deltaTime,f.nearPlane,f.fieldOfView,int(reset));
++        if(!reset)MiniFIGrab(cmd,frame,s.generated,v.base);
++        return reset?nil:s.generated;
++    }
++    return nil;
++}
++} // namespace
++#endif
+ 
+ namespace MetalPresent {
+ 
+@@ -21,6 +693,12 @@
+     // Presents copy into the drawable (a blit), so its texture is not framebuffer-only.
+     layer.framebufferOnly = NO;
+     layer.maximumDrawableCount = std::clamp<NSUInteger>(config.max_drawables, 2, 3);
++#if TARGET_OS_IPHONE
++    if(MiniFIEnabled()){
++        // Two presents per game frame require three drawable buffers.
++        layer.maximumDrawableCount=3;
++    }
++#endif
+ #if !TARGET_OS_IPHONE // iOS always syncs to the display
+     layer.displaySyncEnabled = config.display_sync;
+ #endif
+@@ -74,6 +752,42 @@
+                                  sampler linear [[sampler(0)]]) {
+     return frame.sample(linear, in.uv);
+ }
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Compare directional subpixel blending in the existing Metal pass. The touch overlay
++// is drawn separately. Only the SDR scene is filtered; the centre supplies alpha.
++fragment float4 present_edge(Out in [[stage_in]], texture2d<float> frame [[texture(0)]],
++                            sampler linear [[sampler(0)]]) {
++    const float2 uv=in.uv;
++    const float2 px=1.0f/float2(frame.get_width(),frame.get_height());
++    const float4 base=frame.sample(linear,uv);
++    const half3 w=half3(0.26h,0.65h,0.09h);
++    const half3 center=half3(base.rgb);
++    const half mid=dot(center,w);
++    const float2 a=px*0.70f,b=float2(a.x,-a.y);
++    const half3 nw=half3(frame.sample(linear,uv-a).rgb);
++    const half3 ne=half3(frame.sample(linear,uv+b).rgb);
++    const half3 sw=half3(frame.sample(linear,uv-b).rgb);
++    const half3 se=half3(frame.sample(linear,uv+a).rgb);
++    const half4 l=half4(dot(nw,w),dot(ne,w),dot(sw,w),dot(se,w));
++    const half lo=min(mid,min(min(l.x,l.y),min(l.z,l.w)));
++    const half hi=max(mid,max(max(l.x,l.y),max(l.z,l.w)));
++    const half contrast=hi-lo;
++    if(contrast<max(0.016h,hi*0.10h))return base;
++    // Estimate the tangent to the contour in source texels. Across a straight
++    // edge both taps agree; a single-pixel stair is displaced toward its neighbours.
++    const float2 dir=float2(l.z+l.w-l.x-l.y,l.x+l.z-l.y-l.w);
++    const float2 step=dir*rsqrt(dot(dir,dir)+0.00004f)*px;
++    const half3 p=half3(frame.sample(linear,uv+step*1.26f,level(0.0f)).rgb);
++    const half3 q=half3(frame.sample(linear,uv-step*1.26f,level(0.0f)).rgb);
++    const half3 along=(p+q)*0.5h;
++    const half3 avg=(nw+ne+sw+se)*0.25h;
++    const half thin=saturate(abs(dot(avg,w)-mid)/max(contrast,0.01h));
++    const half confidence=1.0h-smoothstep(0.38h,1.04h,abs(dot(p-q,w))/contrast);
++    const half fade=smoothstep(0.012h,0.085h,contrast);
++    const half3 filtered=mix(center,along,0.57h*confidence*fade);
++    const half3 outColor=mix(filtered,avg,thin*thin*0.32h*fade);
++    return float4(float3(outColor),base.a);
++}
+ )";
+ 
+ struct Passes {
+@@ -93,8 +807,10 @@
+                         error.localizedDescription.UTF8String);
+         }
+         MTLSamplerDescriptor* sampler = [MTLSamplerDescriptor new];
+-        sampler.minFilter = MTLSamplerMinMagFilterLinear;
+-        sampler.magFilter = MTLSamplerMinMagFilterLinear;
++        const char* opt = std::getenv("BB_MINI_NEAREST");
++        const auto filter = (opt && *opt=='1') ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
++        sampler.minFilter = filter;
++        sampler.magFilter = filter;
+         sampler.sAddressMode = MTLSamplerAddressModeClampToEdge;
+         sampler.tAddressMode = MTLSamplerAddressModeClampToEdge;
+         p->sampler = [device newSamplerStateWithDescriptor:sampler];
+@@ -103,14 +819,15 @@
+     return *passes;
+ }
+ 
+-id<MTLRenderPipelineState> Pipeline(Passes& passes, id<MTLDevice> device, MTLPixelFormat format) {
++id<MTLRenderPipelineState> Pipeline(Passes& passes, id<MTLDevice> device, MTLPixelFormat format, bool edge = false) {
++    const NSUInteger key=NSUInteger(format)*2+NSUInteger(edge);
+     std::scoped_lock lock{passes.mutex};
+-    if (auto it = passes.pipelines.find(format); it != passes.pipelines.end()) {
++    if (auto it = passes.pipelines.find(key); it != passes.pipelines.end()) {
+         return it->second;
+     }
+     MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+     desc.vertexFunction = [passes.library newFunctionWithName:@"present_vertex"];
+-    desc.fragmentFunction = [passes.library newFunctionWithName:@"present_fragment"];
++    desc.fragmentFunction = [passes.library newFunctionWithName:(edge?@"present_edge":@"present_fragment")];
+     desc.colorAttachments[0].pixelFormat = format;
+     NSError* error = nil;
+     id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:desc
+@@ -119,9 +836,226 @@
+         std::printf("Metal present: no present pipeline: %s\n",
+                     error.localizedDescription.UTF8String);
+     }
+-    passes.pipelines.emplace(format, pipeline);
++    passes.pipelines.emplace(key, pipeline);
+     return pipeline;
+ }
++
++#if TARGET_OS_IPHONE
++// The temporal output already includes game text. Do not resample it on its way
++// to the spatial scaler. The overlay is drawn at panel resolution afterwards.
++static id<MTLTexture> SpatialPass(id<MTLDevice> device, id<MTLCommandBuffer> command,
++                                  id<MTLTexture> source, id<MTLTexture> drawable) {
++    static const bool enabled = []{
++        const char* s = std::getenv("BB_MINI_SPATIAL");
++        return s && *s=='1';
++    }();
++    if (!enabled || source.width != 1544 || source.height != 1008 ||
++        drawable.width != 2316 || drawable.height != 1512) return source;
++    static id<MTLFXSpatialScaler> scaler;
++    static id<MTLTexture> output;
++    static bool tried = false;
++    if (!tried) {
++        tried = true;
++        if ([MTLFXSpatialScalerDescriptor supportsDevice:device]) {
++            MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
++            d.colorTextureFormat = source.pixelFormat;
++            d.outputTextureFormat = drawable.pixelFormat;
++            d.inputWidth = source.width;
++            d.inputHeight = source.height;
++            d.outputWidth = drawable.width;
++            d.outputHeight = drawable.height;
++            d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
++            scaler = [d newSpatialScalerWithDevice:device];
++            if (scaler && (source.usage == MTLTextureUsageUnknown ||
++                (source.usage & scaler.colorTextureUsage) == scaler.colorTextureUsage)) {
++                MTLTextureDescriptor* desc = [MTLTextureDescriptor
++                    texture2DDescriptorWithPixelFormat:drawable.pixelFormat
++                    width:drawable.width height:drawable.height mipmapped:NO];
++                desc.usage = scaler.outputTextureUsage | MTLTextureUsageShaderRead;
++                desc.storageMode = MTLStorageModePrivate;
++                output = [device newTextureWithDescriptor:desc];
++                output.label = @"Mini spatial 1512p";
++            }
++        }
++        std::printf("BB Mini: MetalFX Spatial 1544x1008 -> 2316x1512 %s format %lu/%lu usage %lu/%lu\n",
++                    scaler && output ? "ready" : "unavailable (linear fallback)",
++                    (unsigned long)source.pixelFormat, (unsigned long)drawable.pixelFormat,
++                    (unsigned long)source.usage, (unsigned long)scaler.colorTextureUsage);
++    }
++    if (!scaler || !output || source.pixelFormat != scaler.colorTextureFormat ||
++        drawable.pixelFormat != scaler.outputTextureFormat) return source;
++    scaler.colorTexture = source;
++    scaler.outputTexture = output;
++    scaler.inputContentWidth = source.width;
++    scaler.inputContentHeight = source.height;
++    [scaler encodeToCommandBuffer:command];
++    return output;
++}
++
++// Optional sparse visual record for a known run made from a local save copy.
++// At most one transfer pending. The complete image stays on-device. No GPU
++// wait, no screen capture APIs, no observation of other apps or the launcher.
++static void MiniStreetSample(id<MTLCommandBuffer> cmd,id<MTLTexture> target,bool real) {
++    static const char* route=std::getenv("BB_MINI_VERIFY")?std::getenv("BB_REVIEW_SAMPLES"):nullptr;
++    if(!route)return;
++    static const bool both=[](){
++        auto* k=std::getenv("BB_TEST_BOTH");
++        return k && *k=='1';
++    }();
++    if(!both && !real)return;
++    static const unsigned step=[]{
++        const char* ms=std::getenv("BB_TEST_DENSITY");
++        return ms?std::clamp(std::atoi(ms),200,8000):2000;
++    }();
++    if(target.width!=2316 || target.height!=1512 || target.pixelFormat!=MTLPixelFormatBGRA8Unorm ||
++       target.framebufferOnly)return;
++    static std::atomic<bool> busy{false};
++    static double next=0;
++    static unsigned count=0;
++    const double now=MiniSeconds();
++    if(next==0)next=now+33.0;
++    if(now<next || count>=4700)return;
++    // Endurance checks also inspect the pixels of the intermediate frame.
++    // If history was reset (e.g. reload), keep sampling the real stream.
++    if(both && ((count%2==0)!=real) && now<next+.24)return;
++    if(busy.exchange(true))return;
++    next=now+step*.001;
++    const uint64_t ts=uint64_t(now*1e6);
++    constexpr NSUInteger W=2316,H=1512,shrink=6,w=W/shrink,h=H/shrink;
++    static id<MTLBuffer> src=[target.device newBufferWithLength:4*W*H options:MTLResourceStorageModeShared];
++    if(!src){busy.store(false);return;}
++    id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];
++    [blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
++              sourceSize:MTLSizeMake(W,H,1) toBuffer:src destinationOffset:0
++   destinationBytesPerRow:4*W destinationBytesPerImage:4*W*H];
++    [blit endEncoding];
++    count++;
++    if(both)std::printf("BBSTREET SAMPLE %llu %c\n",(unsigned long long)ts,real?'R':'G');
++    [cmd addCompletedHandler:^(id<MTLCommandBuffer> done){
++        if(done.status!=MTLCommandBufferStatusCompleted){busy.store(false);return;}
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{
++            static FILE* f=std::fopen(route,"wb");
++            if(f){
++                const auto* bgra=(const unsigned char*)src.contents;
++                static std::vector<unsigned char> pixels(3*w*h);
++                for(unsigned y=0;y<h;y++)for(unsigned x=0;x<w;x++){
++                    auto* at=bgra+4*((y*shrink+2)*W+x*shrink+2);
++                    for(unsigned c=0;c<3;c++)
++                        pixels[(y*w+x)*3+c]=(at[2-c]+at[6-c]+at[4*W+2-c]+at[4*W+6-c]+2)/4;
++                }
++                std::fwrite(&ts,8,1,f);
++                std::fwrite(pixels.data(),1,pixels.size(),f);
++                std::fflush(f);
++            }
++            busy.store(false);
++        });
++    }];
++}
++
++
++// QA only. The capture commands take pixels before the overlay and are inactive
++// in normal play. One trigger records the next 72 frames (a 3x Halton period)
++// in five equal areas, without synchronously reading the GPU on the game thread.
++static void SampleMini(id<MTLCommandBuffer> cmd, id<MTLTexture> target) {
++    static const char* path = std::getenv("BB_MINI_SERIES");
++    static const char* view = std::getenv("BB_MINI_VIEW");
++    if (!path || !view || target.width!=2316 || target.height!=1512 ||
++        target.pixelFormat!=MTLPixelFormatBGRA8Unorm) return;
++    constexpr NSUInteger side = 192, count = 72, area = side*side*4;
++    // Upper-left coordinates in physical screen pixels, fixture "wolf".
++    static const unsigned regions[][2] = {{913,466},{1120,372},{1374,580},{1648,274},{100,40}};
++    constexpr NSUInteger n = sizeof regions/sizeof regions[0];
++    static id<MTLBuffer> run;
++    static NSUInteger index = 0;
++    static unsigned epoch = 0;
++    if (!run && (++epoch % 6 != 0)) return;
++    bool screen = !run && std::remove(view)==0;
++    if (!run && !screen) {
++        if (std::remove(path)!=0) return;
++        run = [target.device newBufferWithLength:n*area*count options:MTLResourceStorageModeShared];
++        index = 0;
++        if (!run) return;
++    }
++    id<MTLBuffer> buffer = screen ?
++        [target.device newBufferWithLength:2316*1512*4 options:MTLResourceStorageModeShared] : run;
++    if (!buffer) return;
++    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
++    for (NSUInteger i=0; i<(screen?1:n); i++) {
++        NSUInteger w = screen?2316:side, h = screen?1512:side;
++        [blit copyFromTexture:target sourceSlice:0 sourceLevel:0
++                 sourceOrigin:MTLOriginMake(screen?0:regions[i][0],screen?0:regions[i][1],0)
++                   sourceSize:MTLSizeMake(w,h,1) toBuffer:buffer
++            destinationOffset:screen?0:(index*n+i)*area
++       destinationBytesPerRow:4*w destinationBytesPerImage:4*w*h];
++    }
++    [blit endEncoding];
++    if (screen || ++index == count) {
++        NSString* filename = [@(screen?view:path) stringByAppendingString:@".bin"];
++        [cmd addCompletedHandler:^(id<MTLCommandBuffer> fin) {
++            if (fin.status!=MTLCommandBufferStatusCompleted) return;
++            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
++                NSData *result = [NSData dataWithBytesNoCopy:buffer.contents length:buffer.length freeWhenDone:NO];
++                [result writeToFile:filename atomically:YES];
++            });
++        }];
++        run = nil;
++    }
++}
++
++static void ObserveMini(id<CAMetalDrawable> drawable, double wait,double begin,bool generated) {
++    static const bool probe = std::getenv("BB_MINI_SERIES") != nullptr;
++    if (!probe && !MiniFIEnabled()) return;
++    const double submitted=CACurrentMediaTime();
++    static unsigned seq=0;
++    const unsigned idnum=++seq;
++    [drawable addPresentedHandler:^(id<MTLDrawable> obj) {
++        if(MiniFIEnabled())MiniDisplayed(obj.presentedTime,generated);
++        if(!probe)return;
++        static std::mutex lock;
++        std::scoped_lock guard{lock};
++        static double previous=0, elapsed=0, total=0, max_ms=0;
++        static unsigned count=0, skipped=0, slots[4]={};
++        double now=obj.presentedTime;
++        // Keep panel delivery, time from presenter entry, and CPU submission-to-panel
++        // interval separate. None of the three measures the complete input latency.
++        static unsigned events=0;
++        static char row[3072]{};
++        static size_t pos=0;
++        pos+=std::snprintf(row+pos,sizeof(row)-pos," %u,%c,%llu,%d,%d",idnum,generated?'G':'R',
++            now>0?(unsigned long long)((now+MiniGpuEpoch())*1.e6+.5):0ull,
++            now>0?int((now-begin)*1.e6+.5):0,now>0?int((now-submitted)*1.e6+.5):0);
++        if(++events>=30){
++            std::printf("BB Mini: delivery%s\n",row);
++            pos=0;events=0;
++        }
++        if (now<=0 || now<=previous) {++skipped;return;}
++        // Only for isolated review runs. Keep the actual time reported by the
++        // display separate from the game's flip and queue completion times.
++        static unsigned long long times[60];
++        static unsigned filled=0;
++        times[filled++]=(unsigned long long)((now+MiniGpuEpoch())*1.e6+.5);
++        if (filled==60) {
++            char series[1536]{};
++            unsigned off=0;
++            for(auto timestamp:times)
++                off+=std::snprintf(series+off,sizeof(series)-off," %llu",timestamp);
++            std::printf("BB Mini: visible-us%s\n",series);
++            filled=0;
++        }
++        double delta=now-previous;
++        previous=now;
++        if (delta>0.5) {elapsed=total=max_ms=0;count=skipped=0;for(auto& v:slots)v=0;return;}
++        total+=wait; max_ms=std::max(max_ms,wait); elapsed+=delta;
++        ++slots[delta < .025?0:delta < .041667?1:delta < .058333?2:3];
++        if (++count>=120) {
++            std::printf("BB Mini: panel %.2f fps, nextDrawable wait mean %.3f ms max %.3f ms, intervals %u/%u/%u/%u, dropped %u\n",
++                        count/elapsed,total/count,max_ms,slots[0],slots[1],slots[2],slots[3],skipped);
++            elapsed=total=max_ms=0; count=skipped=0; for(auto& v:slots)v=0;
++        }
++    }];
++}
++
++#endif
+ 
+ } // namespace
+ 
+@@ -129,43 +1063,117 @@
+     @autoreleasepool {
+         CAMetalLayer* layer = (__bridge CAMetalLayer*)layer_ptr;
+         id<MTLDevice> device = layer.device;
+-        id<CAMetalDrawable> drawable = [layer nextDrawable];
++#if TARGET_OS_IPHONE
++        MiniProcessLoad(device);
++        const double begin_present = CACurrentMediaTime();
++#endif
+         id<MTLTexture> frame = MetalFrame::ImageTexture(static_cast<VkImage>(info.frame));
+         auto& passes = GetPasses(device);
+-        id<MTLRenderPipelineState> pipeline =
+-            drawable ? Pipeline(passes, device, drawable.texture.pixelFormat) : nil;
+-        if (!drawable || !frame || !pipeline) {
+-            if (info.done) {
+-                info.done();
+-            }
+-            return false;
+-        }
++        bool edge=false;
++#if TARGET_OS_IPHONE
++        static const bool chosen=[] {auto* opt=std::getenv("BB_MINI_EDGE");return opt && *opt=='1';}();
++        static const bool nearest=[] {auto* opt=std::getenv("BB_MINI_NEAREST");return opt && *opt=='1';}();
++        static const bool test=std::getenv("BB_MINI_VERIFY")!=nullptr;
++        edge=!nearest && frame && (frame.height==756 || frame.height==1008 || frame.height==1080 || frame.height==1512) &&
++            (chosen || (test && BbToggle::Experiment(1ull<<34)));
++        static int edgeWas=-1;
++        if (test && edgeWas!=int(edge)){
++            std::printf("BB Mini: edge filter %d on %lux%lu\n",int(edge), (unsigned long)frame.width,(unsigned long)frame.height);
++            edgeWas=int(edge);
++        }
++#endif
+         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)MetalLayer::MtlQueue();
+         id<MTLCommandBuffer> cmd = [queue commandBuffer];
+-        cmd.label = @"bbport Metal present";
+-        id<MTLTexture> target = drawable.texture;
+-
+-        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+-        pass.colorAttachments[0].texture = target;
+-        pass.colorAttachments[0].loadAction = MTLLoadActionClear; // the letterbox in black
+-        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+-        id<MTLRenderCommandEncoder> encoder = [cmd renderCommandEncoderWithDescriptor:pass];
+-        encoder.label = @"bbport present";
+-        if (info.fit.width && info.fit.height) {
+-            [encoder setRenderPipelineState:pipeline];
+-            [encoder setViewport:(MTLViewport){double(info.fit.x), double(info.fit.y),
+-                                               double(info.fit.width), double(info.fit.height),
+-                                               0.0, 1.0}];
+-            [encoder setFragmentTexture:frame atIndex:0];
+-            [encoder setFragmentSamplerState:passes.sampler atIndex:0];
+-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+-        }
+-        [encoder endEncoding];
+-        if (info.overlay) {
+-            info.overlay((__bridge void*)cmd, (__bridge void*)target, u32(target.width),
+-                         u32(target.height));
+-        }
++        id<MTLRenderPipelineState> pipeline = Pipeline(passes,device,layer.pixelFormat,edge);
++        if(!pipeline && edge)pipeline=Pipeline(passes,device,layer.pixelFormat);
++        if (!frame || !cmd || !pipeline) {
++            if(info.done)info.done();
++            return false;
++        }
++        auto render=[&](id<MTLCommandBuffer> work, id<CAMetalDrawable> destination,id<MTLTexture> picture,bool real){
++            id<MTLTexture> target=destination.texture;
++#if TARGET_OS_IPHONE
++            const auto inputH=uint32_t(picture.height);
++            picture=SpatialPass(device, work, picture, target);
++            if(real) {
++                const auto outputH=uint32_t(target.height);
++                const auto bits=inputH|(outputH<<16)|
++                    ((inputH!=outputH && picture.height==outputH)?0x80000000u:0u);
++                if(miniSurface.load(std::memory_order_relaxed)!=bits){
++                    miniSurface.store(bits,std::memory_order_relaxed);
++                    std::printf("BB Mini: surface %up -> %up, spatial %u\n",inputH,outputH,bits>>31);
++                }
++            }
++#endif
++            MTLRenderPassDescriptor* pass=[MTLRenderPassDescriptor renderPassDescriptor];
++            pass.colorAttachments[0].texture=target;
++            pass.colorAttachments[0].loadAction=MTLLoadActionClear;
++            pass.colorAttachments[0].clearColor=MTLClearColorMake(0.0,0.0,0.0,1.0);
++            pass.colorAttachments[0].storeAction=MTLStoreActionStore;
++            id<MTLRenderCommandEncoder> encoder=[work renderCommandEncoderWithDescriptor:pass];
++            encoder.label=real?@"bbport present":@"Mini midpoint";
++            if(info.fit.width && info.fit.height){
++                [encoder setRenderPipelineState:pipeline];
++                [encoder setViewport:(MTLViewport){double(info.fit.x), double(info.fit.y),
++                    double(info.fit.width), double(info.fit.height),0.0,1.0}];
++                [encoder setFragmentTexture:picture atIndex:0];
++                [encoder setFragmentSamplerState:passes.sampler atIndex:0];
++                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++            }
++            [encoder endEncoding];
++#if TARGET_OS_IPHONE
++            if(real)SampleMini(work,target);
++            MiniStreetSample(work,target,real);
++#endif
++            if(info.overlay)info.overlay((__bridge void*)work,(__bridge void*)target,u32(target.width),u32(target.height));
++        };
++#if TARGET_OS_IPHONE
++        id<MTLTexture> mid=MiniGenerate(cmd,info.frame,frame);
++        bool pair=false;
++        if(mid) {
++            @autoreleasepool {
++                double before=CACurrentMediaTime();
++                id<CAMetalDrawable> first=MiniDrawable(layer);
++                const double wait=(CACurrentMediaTime()-before)*1000.;
++                if(first){
++                    cmd.label=@"Mini MetalFX in-between";
++                    render(cmd,first,mid,false);
++                    ObserveMini(first,wait,begin_present,true);
++                    [cmd presentDrawable:first afterMinimumDuration:1.0/60.0];
++                    bb_mini_gpu_command(cmd,3);
++                    [cmd commit];pair=true;
++                }
++            }
++            if(pair){
++                id<MTLCommandBuffer> followup=[queue commandBuffer];
++                // If allocation fails the first buffer still reads frame as its UI texture.
++                if(!followup){
++                    [cmd waitUntilCompleted];
++                    if(info.done)info.done();
++                    return false;
++                }
++                cmd=followup;
++            }
++        }
++        const double acquire_start=CACurrentMediaTime();
++#endif
++        id<CAMetalDrawable> drawable=MiniDrawable(layer);
++#if TARGET_OS_IPHONE
++        const double wait_ms=(CACurrentMediaTime()-acquire_start)*1000.;
++#endif
++        if(!drawable){
++            // A reset, a failed first acquire or a committed midpoint can still
++            // reference the real image. Only recycle it once this queue is past it.
++            __block std::function<void()> release_frame = std::move(info.done);
++            [cmd addCompletedHandler:^(id<MTLCommandBuffer>){
++                if(release_frame)release_frame();
++            }];
++            [cmd commit];
++            return false;
++        }
++        cmd.label=@"bbport Metal present";
++        id<MTLTexture> target=drawable.texture;
++        render(cmd,drawable,frame,true);
+ 
+         id<MTLBuffer> dump;
+         if (!info.dump_path.empty()) {
+@@ -183,6 +1191,11 @@
+             destinationBytesPerImage:w * h * 4];
+             [blit endEncoding];
+         }
++#if TARGET_OS_IPHONE
++        ObserveMini(drawable,wait_ms,begin_present,false);
++        if (pair) [cmd presentDrawable:drawable afterMinimumDuration:1.0/60.0];
++        else
++#endif
+         [cmd presentDrawable:drawable];
+         __block std::function<void()> on_done = std::move(info.done);
+         __block std::string path = std::move(info.dump_path);
+@@ -197,6 +1210,9 @@
+               on_done();
+           }
+         }];
++#if TARGET_OS_IPHONE
++        bb_mini_gpu_command(cmd, 2);
++#endif
+         [cmd commit];
+         return true;
+     }
+--- a/gpu/shadps4/video_core/renderer_metal/mtl_shader.mm
++++ b/gpu/shadps4/video_core/renderer_metal/mtl_shader.mm
+@@ -907,8 +907,140 @@
+     return FirstLine(text);
+ }
+ 
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Mini: recover draw constants from read-only storage left in device space
++// by the guest shader translator. Keep SPIRV-Cross' slot and the scalar type.
++// Unknown constructs, writable buffers and per-lane addresses stay untouched.
++static unsigned MiniDrawConstants(std::string& msl, unsigned stages) {
++    using namespace std::string_view_literals;
++    const bool vertex = msl.find("\nvertex ") != std::string::npos;
++    const bool fragment = msl.find("\nfragment ") != std::string::npos;
++    if (vertex == fragment || !(stages & (vertex ? 1U : 2U))) return 0;
++    const auto word = [](char ch) {
++        return ch == '_' || std::isalnum(static_cast<unsigned char>(ch));
++    };
++    constexpr auto decl = "const device "sv;
++    const auto entry = msl.find(vertex ? "\nvertex " : "\nfragment ");
++    const auto body = msl.find('\n', entry + 1);
++    if (body == std::string::npos || msl.find("device ",entry) == std::string::npos)
++        return 0;
++    // Don't promote a slot when aliases could be written in the same shader.
++    for (auto j = entry; (j = msl.find("device ", j)) != std::string::npos; j += 7)
++        if (j < 6 || msl.compare(j-6,6,"const ")) return 0;
++    unsigned changed = 0;
++    for (size_t pos = entry; (pos = msl.find(decl,pos)) != std::string::npos;) {
++        const size_t start = pos;
++        pos += decl.size();
++        const auto amp = msl.find("& ssbo_",pos);
++        if (amp == std::string::npos || amp-pos < 2 || amp-pos > 10 ||
++            msl[pos] != '_' || msl.find_first_not_of("0123456789",pos+1) != amp)
++            continue;
++        const size_t at = amp + 2;
++        const size_t end = msl.find_first_not_of("0123456789",at+5);
++        if (end == std::string::npos || end <= at+5 ||
++            msl.compare(end,10," [[buffer(") || end >= msl.find('\n',entry+1)) continue;
++        const std::string name = msl.substr(at,end-at);
++        // Only the single-member scalar array emitted for raw uint/float SSBOs.
++        const std::string prefix = "struct " + msl.substr(pos,amp-pos) + "\n{\n    ";
++        std::string type;
++        for (const char* t : {"uint","float"})
++            if (msl.find(prefix + t + " data[1];\n};") < entry) type = t;
++        if (type.empty()) continue;
++        bool safe = true;
++        std::vector<size_t> loads;
++        for (auto hit = end; (hit = msl.find(name,hit)) != std::string::npos; ) {
++            const auto begin = hit;
++            hit += name.size();
++            if (word(msl[begin-1]) || (hit<msl.size() && word(msl[hit]))) continue;
++            if (msl.compare(hit,6,".data[")) { safe=false; break; }
++            size_t idx = hit+6;
++            size_t last = msl.find_first_not_of("0123456789",idx);
++            if (last==std::string::npos || last<=idx || last-idx>4 ||
++                (msl.compare(last,2,"u]") && msl[last]!=']')) {safe=false; break;}
++            loads.push_back(hit);
++        }
++        if (!safe || loads.empty()) continue;
++        for (auto it=loads.rbegin(); it!=loads.rend(); ++it) msl.erase(*it,5);
++        const std::string replacement = "constant " + type + "* ";
++        msl.replace(start,at-start,replacement);
++        pos = start+replacement.size()+name.size();
++        ++changed;
++    }
++    return changed;
++}
++
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Reassemble translated vertex float4 loads. The branch is constant for a
++// draw; never assume a device buffer's offset is 16-byte aligned. The
++// bounded syntax here targets just consecutive components of the same
++// float array and a uint index known to have two low bits of zero.
++static unsigned MiniVectorReads(std::string& src) {
++    const auto entry=src.find("\nvertex ");
++    if (entry==std::string::npos || src.find("bbMiniFetch")!=std::string::npos ||
++        src.find("float4(float4(ssbo_",entry)==std::string::npos) return 0;
++    const auto body=src.find('\n',entry+1);
++    if (body==std::string::npos) return 0;
++    const auto args=src.substr(entry,body-entry);
++    unsigned changes=0;
++    size_t pos=body;
++    const auto digits=[](const std::string& s,size_t p){
++        auto end=s.find_first_not_of("0123456789",p);
++        return end==std::string::npos?p:end;
++    };
++    while((pos=src.find("float4(float4(ssbo_",pos))!=std::string::npos){
++        pos+=7; // keep the outer cast
++        auto a=pos+7;
++        auto b=digits(src,a+5);
++        if(b<=a+5 || b>a+8 || src.compare(b,7,".data[_")) continue;
++        auto k=b+6;
++        auto e=digits(src,k+1);
++        if(e<=k+1 || e>k+7)continue;
++        std::string name=src.substr(a,b-a), x=src.substr(k,e-k);
++        auto arg=args.find("& "+name+" [[buffer(");
++        if(arg==std::string::npos)continue;
++        auto def=args.rfind("const device _",arg);
++        if(def==std::string::npos || digits(args,def+14)!=arg || arg<=def+14)continue;
++        const auto type=args.substr(def+13,arg-def-13);
++        if(src.find("struct "+type+"\n{\n    float data[1];\n};")>=entry)continue;
++        auto declare=src.find("\n    uint "+x+" = ",body);
++        if(declare==std::string::npos || declare>=pos)continue;
++        auto last=src.find('\n',declare+1);
++        if(last>=pos)continue;
++        auto expr=src.substr(declare+1,last-declare-1);
++        // Exact forms emitted for 16- and 48-byte rows of matrices.
++        bool ok=false;
++        for (auto suffix:{std::string(" * 4u;"),std::string(" * 12u;")}) {
++            if(!expr.ends_with(suffix)) continue;
++            const size_t start=expr.find(" = ")+3;
++            auto lhs=expr.substr(start,expr.size()-suffix.size()-start);
++            if(lhs.empty())continue;
++            if(lhs[0]=='_' && lhs.size()>1 && lhs.find_first_not_of("0123456789",1)==std::string::npos)ok=true;
++            if(lhs.starts_with("(_") && lhs.ends_with("u)")){
++                const auto lim=digits(lhs,2);
++                if(lim>2 && lhs.substr(lim,3)==" + " && lim+3<lhs.size()-2 &&
++                   digits(lhs,lim+3)==lhs.size()-2)ok=true;
++            }
++        }
++        if (!ok)continue;
++        const auto op=name+".data["+x;
++        std::string before="float4("+op+"], "+op+" + 1u], "+op+" + 2u], "+op+" + 3u])";
++        if (src.compare(pos,before.size(),before))continue;
++        std::string after="bbMiniFetch("+name+".data, "+x+")";
++        src.replace(pos,before.size(),after);
++        pos+=after.size();++changes;
++    }
++    if(changes)src.insert(entry,R"(
++inline float4 bbMiniFetch(const device float* m, uint i) {
++    if ((reinterpret_cast<ulong>(m) & 15ul) == 0ul)
++        return *reinterpret_cast<const device float4*>(&m[i]);
++    return float4(m[i],m[i+1u],m[i+2u],m[i+3u]);
++}
++)");
++    return changes;
++}
++
+ MetalObjects BuildLibrary(id<MTLDevice> device, const std::string& msl, const std::string& entry,
+-                          std::string_view label) {
++                          std::string_view label, bool keepOriginal=false) {
+     MetalObjects objects{};
+     @autoreleasepool {
+         MTLCompileOptions* options = [MTLCompileOptions new];
+@@ -926,6 +1058,21 @@
+             options.fastMathEnabled = !safe_math;
+         }
+         std::string source = msl;
++        unsigned draw_constants=0;
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++        static const unsigned selection=[](){
++            const auto* v=std::getenv("BB_MINI_CONST");
++            return v && v[0]>='1' && v[0]<='3' && !v[1] ? unsigned(v[0]-'0') : 0u;
++        }();
++        if (selection && !keepOriginal) {
++            draw_constants = MiniDrawConstants(source, selection);
++            static const bool use_vectors=[]{
++                const auto* value=std::getenv("BB_MINI_VECTOR");
++                return value && !std::strcmp(value,"1");
++            }();
++            if (use_vectors) draw_constants += MiniVectorReads(source);
++        }
++#endif
+         objects.mrt_constants = UseMrtConstants(source);
+         NSError* error = nil;
+         const auto library_start = std::chrono::steady_clock::now();
+@@ -950,6 +1097,10 @@
+                         static_cast<unsigned long long>(++libraries), us / 1000.0, total / 1000.0);
+         }
+         if (!library) {
++            if (draw_constants) {
++                std::printf("BB Mini: keep original Metal function %s\n",entry.c_str());
++                return BuildLibrary(device,msl,entry,label,true);
++            }
+             objects.error = "Metal: " + FirstMetalError(error ? error.localizedDescription.UTF8String
+                                                               : "unknown error");
+             return objects;
+@@ -967,6 +1118,10 @@
+                                          error:&error]
+                 : [library newFunctionWithName:name];
+         if (!function) {
++            if (draw_constants) {
++                std::printf("BB Mini: keep original Metal function %s\n",entry.c_str());
++                return BuildLibrary(device,msl,entry,label,true);
++            }
+             objects.error = fmt::format("Metal: function '{}' not found in the library", entry);
+             return objects;
+         }
+--- a/gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm
++++ b/gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm
+@@ -3,6 +3,10 @@
+ 
+ #import <Metal/Metal.h>
+ 
++#import <TargetConditionals.h>
++#if TARGET_OS_IPHONE
++extern "C" void bb_mini_gpu_command(id<MTLCommandBuffer>,unsigned);
++#endif
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -408,6 +412,9 @@
+                     }
+                 }
+                 CompleteFence(cmd, fence);
++#if TARGET_OS_IPHONE
++                bb_mini_gpu_command(cmd, 3);
++#endif
+                 [cmd commit];
+             }
+             return;
+@@ -444,6 +451,9 @@
+               MetalFrame::TimedRelease("temporary buffers", keep);
+             }];
+         }
++#if TARGET_OS_IPHONE
++        bb_mini_gpu_command(o->cmd, 0);
++#endif
+         [o->cmd commit];
+         }
+         static std::atomic<unsigned long long> committed{0};
+@@ -1503,6 +1513,9 @@
+ VKAPI_ATTR VkResult VKAPI_CALL NativeWaitIdle(VkDevice) {
+     id<MTLCommandBuffer> cmd = [queue commandBuffer];
+     if (!cmd) return VK_ERROR_DEVICE_LOST;
++#if TARGET_OS_IPHONE
++    bb_mini_gpu_command(cmd, 3);
++#endif
+     [cmd commit];
+     [cmd waitUntilCompleted];
+     return cmd.status == MTLCommandBufferStatusCompleted ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+--- a/gpu/shadps4/video_core/renderer_vulkan/host_passes/pp_pass.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/host_passes/pp_pass.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "video_core/renderer_vulkan/host_passes/pp_pass.h"
+ 
++#include <cstdlib>
+ #include "common/assert.h"
+ #include "core/emulator_settings.h"
+ #include "video_core/host_shaders/fs_tri_vert.h"
+@@ -57,9 +58,13 @@
+     device->DestroyShader(vs.handle);
+     device->DestroyShader(fs.handle);
+ 
++    // Exact three-by-three pixels on iPad mini. The game, UI and MetalFX keep their own
++    // texture filtering. Only the last presentation pass may use point sampling.
++    const char* point = std::getenv("BB_MINI_NEAREST");
++    const auto filter = point && *point == '1' ? Backend::Filter::Nearest : Backend::Filter::Linear;
+     sampler = device->CreateSampler({
+-        .mag_filter = Backend::Filter::Linear,
+-        .min_filter = Backend::Filter::Linear,
++        .mag_filter = filter,
++        .min_filter = filter,
+         .mipmap_mode = Backend::MipmapMode::Nearest,
+         .address_u = Backend::AddressMode::ClampToEdge,
+         .address_v = Backend::AddressMode::ClampToEdge,
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_barrier_tracker.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_barrier_tracker.cpp
+@@ -1,12 +1,74 @@
+ // SPDX-FileCopyrightText: Copyright DXVK Project
+ // SPDX-License-Identifier: Zlib
+ 
++#include <algorithm>
++#include <array>
+ #include <bit>
++#include <new>
+ #include "video_core/renderer_vulkan/vk_barrier_tracker.h"
+ 
+ namespace Vulkan {
+ 
+-BarrierTracker::BarrierTracker() {
++// A draw binds many short ranges. Appending them is cheaper than balancing
++// a tree for every binding. Pages select candidates only, never the result.
++// Preserve *every* byte endpoint, even for adjacent ranges. A page-crossing
++// read, exhausted capacity, or a write takes the original tree path.
++struct BarrierTracker::ReadIndex {
++    static constexpr u32 Shift = 16;
++    static constexpr u32 Buckets = 1024;
++    static constexpr u32 Capacity = 8192;
++    struct Item { AddressRange range; u32 next; };
++    struct Head { u32 epoch, first; };
++    std::array<Item, Capacity> items;
++    std::array<Head, Buckets> heads{};
++    u32 used = 0;
++    u32 epoch = 1;
++
++    static u32 Key(u64 resource, u64 page) {
++        return u32(page ^ (page >> 10) ^ (resource >> 4) ^ (resource >> 16)) & (Buckets-1);
++    }
++    bool Add(const AddressRange& r) {
++        const u64 page = r.range_start >> Shift;
++        if (r.range_start > r.range_end || page != (r.range_end >> Shift) || used == Capacity)
++            return false;
++        auto& head = heads[Key(r.resource, page)];
++        items[used] = {r, head.epoch == epoch ? head.first : 0};
++        head = {epoch, ++used}; // one-based links
++        return true;
++    }
++    bool Find(const AddressRange& r) const {
++        if (!used) return false;
++        const u64 first = r.range_start >> Shift;
++        const u64 last = r.range_end >> Shift;
++        if (r.range_start > r.range_end || last - first > 15) {
++            // Very large queries are rare. Bound the search by actual entries.
++            for (u32 i = 0; i < used; ++i)
++                if (items[i].range.Overlaps(r)) return true;
++            return false;
++        }
++        for (u64 page = first; page <= last; ++page) {
++            const auto& head = heads[Key(r.resource, page)];
++            if (head.epoch != epoch) continue;
++            for (u32 i = head.first; i; i = items[i-1].next)
++                if (items[i-1].range.Overlaps(r)) return true;
++        }
++        return false;
++    }
++    void Reset() {
++        if (!used) return;
++        used = 0;
++        if (!++epoch) {
++            heads.fill({});
++            epoch = 1;
++        }
++    }
++};
++BarrierTracker::~BarrierTracker() = default;
++bool BarrierTracker::Empty() const {
++    return !root_mask_valid && (!reads || !reads->used);
++}
++BarrierTracker::BarrierTracker(bool index_reads) {
++    if (index_reads) reads.reset(new (std::nothrow) ReadIndex);
+     // Having an accessible 0 node makes certain things easier to
+     // implement and allows us to use 0 as an invalid node index.
+     nodes.emplace_back();
+@@ -18,12 +80,14 @@
+ }
+ 
+ bool BarrierTracker::FindRange(const AddressRange& range, Access access_type) const {
++    if (reads && access_type == Access::Read && reads->Find(range)) return true;
+     u32 root_index = ComputeRootIndex(range, access_type);
+     u32 node_index = FindNode(range, root_index);
+     return node_index;
+ }
+ 
+ void BarrierTracker::InsertRange(const AddressRange& range, Access access_type) {
++    if (reads && access_type == Access::Read && reads->Add(range)) return;
+     // If we can just insert the node with no conflicts, we don't have to do anything.
+     u32 root_index = ComputeRootIndex(range, access_type);
+     u32 node_index = InsertNode(range, root_index);
+@@ -82,6 +146,7 @@
+ }
+ 
+ void BarrierTracker::Clear() {
++    if (reads) reads->Reset();
+     root_mask_valid = 0;
+     while (root_mask_subtree) {
+         // Free subtrees if any, but keep the root node intact
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_barrier_tracker.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_barrier_tracker.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <memory>
+ #include <vector>
+ #include "common/types.h"
+ 
+@@ -94,8 +95,8 @@
+     constexpr static u32 HashTableSize = 32u;
+ 
+ public:
+-    explicit BarrierTracker();
+-    ~BarrierTracker() = default;
++    explicit BarrierTracker(bool index_reads = false);
++    ~BarrierTracker();
+ 
+     /// Checks whether there is a pending access of a given type
+     bool FindRange(const AddressRange& range, Access access_type) const;
+@@ -107,9 +108,7 @@
+     void Clear();
+ 
+     /// Checks whether any resources are dirty
+-    bool Empty() const {
+-        return !root_mask_valid;
+-    }
++    bool Empty() const;
+ 
+ private:
+     u32 AllocateNode();
+@@ -132,6 +131,9 @@
+     u64 root_mask_subtree{};
+     std::vector<BarrierTreeNode> nodes;
+     std::vector<u32> free;
++    // Optional exact, short-lived reads. Does not contain written ranges.
++    struct ReadIndex;
++    std::unique_ptr<ReadIndex> reads;
+ };
+ 
+ } // namespace Vulkan
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_metalfx.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_metalfx.cpp
+@@ -376,6 +376,8 @@
+             .motion_scale_y = 1.0f,
+             .reset = frame.reset,
+             .depth_reversed = false,
++            .near_plane = frame.near_plane,
++            .fov_radians = frame.fov_radians,
+         };
+         std::string error;
+         if (!scaler->EncodeNative(metal,
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_metalfx.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_metalfx.h
+@@ -70,6 +70,7 @@
+         bool hdr;
+         std::array<float, 2> jitter; ///< render pixels, the FSR 3 convention
+         bool reset;
++        float near_plane, fov_radians;
+     };
+     /// Submits the frame so far (and waits for it when synchronous), upscales, and records the
+     /// copy of the result into `output` in a new command buffer, submitted when asynchronous:
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_pipeline_serialization.cpp
+@@ -486,6 +486,10 @@
+     }
+ 
+     LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
++#if defined(__APPLE__) && defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
++    std::printf("BB Mini: pipeline cache restored %u of %u, damaged %u\n",
++                num_pipelines, num_total_pipelines, num_damaged);
++#endif
+     if (num_total_pipelines > num_pipelines) {
+         LOG_WARNING(Render, "{} stale pipelines were found. Consider re-generating the cache",
+                     num_total_pipelines - num_pipelines);
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_presenter.cpp
+@@ -13,6 +13,12 @@
+ #include "video_core/renderdoc.h"
+ #include "video_core/renderer_vulkan/vk_platform.h"
+ #include "bbport_game_menu.h"
++#if defined(__APPLE__)
++#include <TargetConditionals.h>
++#if TARGET_OS_IPHONE
++extern void MiniTagInterpolation(void*,bool);
++#endif
++#endif
+ #include "bbport_overlay.h"
+ #ifdef BB_METAL_BACKEND
+ #include "video_core/renderer_metal/mtl_vk_layer.h"
+@@ -114,9 +120,9 @@
+     u32 dst_height = swapchain_height;
+ 
+     if (frame_aspect > swapchain_aspect) {
+-        dst_height = static_cast<s32>(swapchain_width / frame_aspect);
++        dst_height = static_cast<s32>(std::lround(swapchain_width / frame_aspect));
+     } else {
+-        dst_width = static_cast<s32>(swapchain_height * frame_aspect);
++        dst_width = static_cast<s32>(std::lround(swapchain_height * frame_aspect));
+     }
+ 
+     const s32 offset_x = (swapchain_width - dst_width) / 2;
+@@ -316,6 +322,11 @@
+     }
+ 
+     Frame* frame = GetRenderFrame();
++#if defined(__APPLE__) && TARGET_OS_IPHONE && BB_METAL_BACKEND
++    // Associate the one freshly decoded scene with the actual swap frame, before
++    // recording any future frames. WaitSubmitted precedes any use by Present.
++    MiniTagInterpolation(reinterpret_cast<void*>(static_cast<VkImage>(frame->image)),upscaled);
++#endif
+ 
+     const auto frame_subresources = vk::ImageSubresourceRange{
+         .aspectMask = vk::ImageAspectFlagBits::eColor,
+@@ -915,6 +926,14 @@
+         metal_presenting.insert(frame);
+     }
+     const auto fit = MakeImageBlitFit(frame->width, frame->height, extent.width, extent.height);
++    if (std::getenv("BB_MINI_NEAREST")) {
++        static std::atomic<unsigned long long> last_size = 0;
++        const unsigned long long dims = (static_cast<unsigned long long>(frame->width) << 32) | frame->height;
++        if (last_size.exchange(dims) != dims) {
++            std::fprintf(stderr, "BB Mini: present %ux%u, drawable %ux%u, nearest %s\n",
++                         frame->width, frame->height, extent.width, extent.height, std::getenv("BB_MINI_NEAREST"));
++        }
++    }
+     {
+         std::scoped_lock submit_lock{Scheduler::submit_mutex};
+         swapchain.PresentFrame(
+@@ -978,12 +997,26 @@
+     }
+     const float ratio = (float)width / (float)height;
+ 
++    // On the mini use the output surface requested for this pass; UIKit & HUD
++    // overlays are composited at the physical panel resolution after this.
++    static const int stage = [] {
++        const auto* v = std::getenv("BB_MINI_SPATIAL");
++        return v && v[0]>='1' && v[0]<='4' && !v[1] ? v[0]-'0' : 0;
++    }();
++    // 1080p rounds the 1654.286-wide panel fit to an even 1654 pixels.
++    // Compare the source's own ratio, not the unrounded physical panel.
++    const bool scene1080 = stage==4 && std::abs(expected_ratio-1654.f/1080.f)<0.0001f;
++    if (stage && width==2316 && height==1512 && (scene1080 || std::abs(expected_ratio-ratio)<0.0001f)) {
++        expected_frame_width=stage==4?1654:stage==3?1158:1544;
++        expected_frame_height=stage==4?1080:stage==3?756:1008;
++        return;
++    }
+     expected_frame_height = height;
+     expected_frame_width = width;
+     if (ratio > expected_ratio) {
+-        expected_frame_width = static_cast<s32>(height * expected_ratio);
++        expected_frame_width = static_cast<s32>(std::lround(height * expected_ratio));
+     } else {
+-        expected_frame_height = static_cast<s32>(width / expected_ratio);
++        expected_frame_height = static_cast<s32>(std::lround(width / expected_ratio));
+     }
+ }
+ 
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -3402,6 +3402,30 @@
+     return true;
+ }
+ 
++// Record the actual guest index locations vs the Metal offsets for a local
++// replay. This read-only diagnostic is disabled for the player's app.
++extern "C" int runtime_memory_pool_phys(uintptr_t address, uint64_t* phys, uintptr_t* end);
++static void TraceMiniIndex(VAddr address, u64 bytes, u64 bound) {
++    static const bool active=std::getenv("BB_MINI_VERIFY") && std::getenv("BB_POOL_REACH");
++    if (!active || !bytes) return;
++    uint64_t phys=0;uintptr_t end=0;
++    if(!runtime_memory_pool_phys(address,&phys,&end) || address+bytes>end)return;
++    static std::atomic<u64> seen{},upper{},over{},peak{},bound_peak{};
++    const u64 n=++seen;
++    const bool high=phys+bytes>(u64{1}<<32);
++    const bool atRisk=bound+bytes>(u64{1}<<32);
++    const u64 hi=high?++upper:upper.load();
++    const u64 risk=atRisk?++over:over.load();
++    u64 old=peak.load();
++    while(old<phys+bytes && !peak.compare_exchange_weak(old,phys+bytes)){}
++    old=bound_peak.load();
++    while(old<bound+bytes && !bound_peak.compare_exchange_weak(old,bound+bytes)){}
++    if(n==1 || (high && hi==1) || (atRisk && risk==1) || n%100000==0)
++        std::printf("BBTEX INDEX %llu %llu %llu %llu %llu\n",(unsigned long long)n,
++            (unsigned long long)hi,(unsigned long long)risk,
++            (unsigned long long)peak.load(),(unsigned long long)bound_peak.load());
++}
++
+ void Rasterizer::ResolveIndexBuffer(u32 index_offset) {
+     BB_SECTION(ResolveIndexBuffer);
+     const auto& regs = Regs();
+@@ -3418,6 +3442,7 @@
+     const u32 index_buffer_size = regs.num_indices * index_size;
+     const auto [buffer, offset] =
+         buffer_cache.ObtainBuffer(index_address, index_buffer_size, false);
++    TraceMiniIndex(index_address,index_buffer_size,offset);
+     needs_barrier |= runtime.IsBufferAccessed(buffer, offset, index_buffer_size);
+     // ResetBindings tracks graphics reads after the draw. Without this, an upload into a
+     // mirrored index range could overtake the previous draw's fixed-function index fetches.
+@@ -4208,7 +4233,8 @@
+         static std::atomic<u64> seen{0};
+         const u32 kind = u32(sharp.xy_min_filter.Value()) * 3 * 5 + u32(sharp.mip_filter.Value()) * 5 +
+                          u32(sharp.max_aniso.Value());
+-        if (kind < 64 && !(seen.fetch_or(1ull << kind) & (1ull << kind))) {
++        if (kind < 64 && !(seen.load(std::memory_order_relaxed) & (1ull << kind)) &&
++            !(seen.fetch_or(1ull << kind, std::memory_order_relaxed) & (1ull << kind))) {
+             std::printf("Sampler: game uses min filter %u, mip filter %u, anisotropy %.0fx\n",
+                         u32(sharp.xy_min_filter.Value()), u32(sharp.mip_filter.Value()),
+                         sharp.MaxAniso());
+@@ -4226,11 +4252,21 @@
+     if (AmdGpu::IsAnisoFilter(sharp.xy_min_filter) && sharp.MaxAniso() >= forced) {
+         return;
+     }
++    static const bool verify = std::getenv("BB_MINI_VERIFY") != nullptr;
++    const bool raised = verify && forced == 4 && sampler_lod_bias < 0 &&
++                        (!AmdGpu::IsAnisoFilter(sharp.xy_min_filter) || sharp.MaxAniso() < 4);
+     sharp.xy_min_filter.Assign(AmdGpu::Filter::AnisoLinear);
+     if (sharp.xy_mag_filter == AmdGpu::Filter::Bilinear) {
+         sharp.xy_mag_filter.Assign(AmdGpu::Filter::AnisoLinear);
+     }
+     sharp.max_aniso.Assign(ratio);
++    if (raised && sharp.MaxAniso() == 4) {
++        static const bool logged = [] {
++            std::printf("BB Mini: scene material filter raised to 4x before sampler lookup\n");
++            return true;
++        }();
++        (void)logged;
++    }
+ }
+ 
+ void Rasterizer::BindSamplers(const Shader::Info& stage, const PreparedStage* prepared,
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_runtime.cpp
+@@ -133,7 +133,10 @@
+ 
+ Runtime::Runtime(const Instance& instance_, Scheduler& scheduler_)
+     : instance{instance_}, scheduler{scheduler_}, staging_pool{instance_, scheduler_},
+-      encoder{&scheduler_.Encoder()} {
++      encoder{&scheduler_.Encoder()}, barrier_tracker{[] {
++          const char* setting = std::getenv("BB_MINI_INDEX_READS");
++          return setting && setting[0] == '1';
++      }()} {
+     blit_helper = std::make_unique<VideoCore::BlitHelper>(instance, scheduler);
+     depth_resampler = std::make_unique<DepthResampler>(instance, scheduler);
+ 
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp
+@@ -28,6 +28,11 @@
+ #include "bbport_threads.h"
+ 
+ #include <map>
++#if defined(__APPLE__) && defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__)
++#include <os/os_sync_wait_on_address.h>
++#include <cerrno>
++#define BB_MINI_WAIT_API 1
++#endif
+ 
+ namespace Vulkan {
+ 
+@@ -536,6 +541,69 @@
+     return chunk;
+ }
+ 
++// On a phone the cost of continuously yielding while another thread finishes
++// adds up quickly. Keep the same counters, release/acquire pairs and ordering.
++// A short timeout also lets the command processor return to helping copies.
++namespace {
++#ifdef BB_MINI_WAIT_API
++enum class MiniWaitPolicy { Yield, Always, Target };
++MiniWaitPolicy MiniSleepOnCopy() {
++    static const auto enabled = []{
++        const char* flag = std::getenv("BB_MINI_HOST_WAIT");
++        const auto use = flag && !std::strcmp(flag, "target") ? MiniWaitPolicy::Target :
++            flag && !std::strcmp(flag, "sleep") ? MiniWaitPolicy::Always : MiniWaitPolicy::Yield;
++        if (std::getenv("BB_MINI_VERIFY"))
++            std::printf("BB Mini: bounded host copy wait %d\n", int(use));
++        return use;
++    }();
++    return enabled;
++}
++#endif
++}
++void Scheduler::MiniWaitCopy(CopyProgress& progress, u64 target) {
++#ifdef BB_MINI_WAIT_API
++    auto& counter = progress.count;
++    static_assert(sizeof(counter) == sizeof(u64) && std::atomic<u64>::is_always_lock_free);
++    const auto policy = MiniSleepOnCopy();
++    if (policy != MiniWaitPolicy::Yield) {
++        // Register before rechecking the completion count. An extra waiter
++        // can still use the existing yield path without disturbing this one.
++        const bool one = policy == MiniWaitPolicy::Target;
++        u64 idle = 0;
++        if (one && !progress.waiting.compare_exchange_strong(idle, target,
++                                                              std::memory_order_acq_rel)) {
++            std::this_thread::yield();
++            return;
++        }
++        const u64 prior = counter.load(std::memory_order_acquire);
++        if (prior < target) {
++            // A missed or stale notification can only cost one short wait.
++            // The caller always reloads count and can help finish copy jobs.
++            const int saved = errno;
++            (void)os_sync_wait_on_address_with_timeout(&counter, prior, sizeof(prior),
++                OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, 128000);
++            errno = saved;
++        }
++        if (one) progress.waiting.store(0, std::memory_order_release);
++        return;
++    }
++#endif
++    std::this_thread::yield();
++}
++
++void Scheduler::MiniWakeCopy(CopyProgress& progress, u64 completed) {
++#ifdef BB_MINI_WAIT_API
++    const auto policy = MiniSleepOnCopy();
++    if (policy == MiniWaitPolicy::Always ||
++        (policy == MiniWaitPolicy::Target && completed &&
++         completed == progress.waiting.load(std::memory_order_acquire))) {
++        const int saved = errno;
++        (void)os_sync_wake_by_address_all(&progress.count, sizeof(u64), OS_SYNC_WAKE_BY_ADDRESS_NONE);
++        errno = saved;
++    }
++#endif
++}
++
+ void Scheduler::SignalAfterHostCopies(std::function<void()> signal) {
+     // A direct segment queues it too: signals queued before it must not be overtaken.
+     if (!IsRecordingDeferred() && !direct_segment) {
+@@ -548,7 +616,8 @@
+     RecordOrdered([signal = std::move(signal), done = deferred_signals_done]() mutable {
+         BbCopy::AfterCopies([signal = std::move(signal), done = std::move(done)] {
+             signal();
+-            done->fetch_add(1, std::memory_order_release);
++            const u64 completed = done->count.fetch_add(1, std::memory_order_release) + 1;
++            MiniWakeCopy(*done, completed);
+         });
+     });
+     KickRecording(true);
+@@ -556,16 +625,16 @@
+ 
+ void Scheduler::WaitDeferredSignals() {
+     const u64 issued = deferred_signals_issued.load(std::memory_order_relaxed);
+-    if (deferred_signals_done->load(std::memory_order_acquire) >= issued ||
++    if (deferred_signals_done->count.load(std::memory_order_acquire) >= issued ||
+         BbToggle::Disabled(BbToggle::OrderedGuestWrites)) {
+         return;
+     }
+     BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
+     KickRecording(true);
+-    while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
++    while (deferred_signals_done->count.load(std::memory_order_acquire) < issued) {
+         // Helps the copy threads the signals wait for.
+         BbCopy::WaitAsync();
+-        std::this_thread::yield();
++        MiniWaitCopy(*deferred_signals_done, issued);
+     }
+ }
+ 
+@@ -642,12 +711,12 @@
+             s.host_copy_sources_done = std::max(s.host_copy_sources_done, seen);
+         }
+     } forget{*this, sources_seen};
+-    if (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
++    if (host_copies_done.count.load(std::memory_order_acquire) < host_copies_issued) {
+         BbStats::WaitTimer timer{BbStats::host_copies_wait_ns};
+         BbStats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
+         KickRecording(true);
+-        while (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
+-            std::this_thread::yield();
++        while (host_copies_done.count.load(std::memory_order_acquire) < host_copies_issued) {
++            MiniWaitCopy(host_copies_done, host_copies_issued);
+         }
+     }
+     BbStats::WaitTimer timer{BbStats::copy_threads_wait_ns};
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.h
+@@ -667,7 +667,8 @@
+     void RecordHostCopy(Func&& copy) {
+         RecordOrdered([copy = std::forward<Func>(copy), this, seq = ++host_copies_issued] {
+             copy();
+-            host_copies_done.store(seq, std::memory_order_release);
++            host_copies_done.count.store(seq, std::memory_order_release);
++            MiniWakeCopy(host_copies_done, seq);
+         });
+     }
+ 
+@@ -1015,7 +1016,15 @@
+     }
+     std::unique_ptr<CommandPool> direct_pool; ///< used by the producer thread only
+     u64 host_copies_issued = 0;
+-    std::atomic<u64> host_copies_done{0};
++    // Completed work and the optional wait threshold share a lifetime.
++    // Only count authorizes a guest read; waiting is just a wakeup hint.
++    struct CopyProgress {
++        std::atomic<u64> count{0};
++        std::atomic<u64> waiting{0};
++    };
++    static void MiniWakeCopy(CopyProgress& progress, u64 completed);
++    static void MiniWaitCopy(CopyProgress& progress, u64 target);
++    CopyProgress host_copies_done{};
+     /// Host copy sources by 64 KiB granule in a direct-mapped table: a slot is pending while its
+     /// note is newer than the last completed WaitHostCopies; a slot two granules share is a
+     /// wildcard (any granule mapping there counts as pending).
+@@ -1033,8 +1042,7 @@
+     std::atomic<u64> deferred_signals_issued{0}; ///< by the thread recording (A or B)
+     std::atomic<u32> producer_tid{0};                 ///< ProducerScope: the thread inside
+     std::atomic<const char*> producer_where{nullptr}; ///< and where
+-    std::shared_ptr<std::atomic<u64>> deferred_signals_done =
+-        std::make_shared<std::atomic<u64>>(0);
++    std::shared_ptr<CopyProgress> deferred_signals_done = std::make_shared<CopyProgress>();
+     tracy::VkCtxScope* profiler_scope{};
+ };
+ 
+--- a/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
++++ b/gpu/shadps4/video_core/renderer_vulkan/vk_temporal_upscaler.cpp
+@@ -25,6 +25,9 @@
+ 
+ #include "bbport_settings.h"
+ #include "bbport_toggles.h"
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
+ #if BB_FSR
+ #include "ffx_vk_portable.h"
+ #endif
+@@ -45,6 +48,9 @@
+ #include "video_core/texture_cache/texture_cache.h"
+ #if BB_METAL_BACKEND
+ #include "video_core/renderer_metal/mtl_vk_layer.h"
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++extern bool MiniResolvePanel(void* command, void* source, void* target, float sharpness);
++#endif
+ #endif
+ 
+ namespace Vulkan {
+@@ -521,6 +527,12 @@
+         : Motion::JitterPhases(scene_targets.Size().width, 1920);
+     jitter_index = jitter_index % phases + 1;
+     jitter = {Halton(jitter_index, 2) - 0.5f, Halton(jitter_index, 3) - 0.5f};
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++    static const bool test=std::getenv("BB_MINI_VERIFY")!=nullptr;
++    if (test && BbToggle::Experiment(1ull<<35)) {
++        jitter[0]*=0.30f;jitter[1]*=0.30f;
++    }
++#endif
+     return changed;
+ }
+ 
+@@ -1493,7 +1505,20 @@
+ float TemporalUpscaler::SceneMipBias() const {
+     if (!Active() || BbSettings::Get().upscaler == BbSettings::UpscalerTaa) return 0.0f;
+     const float render = float(BbSettings::Get().active_render_width.load());
+-    const float output = float(Scaled() ? target_width : 1920u);
++    float output = float(Scaled() ? target_width : 1920u);
++#if defined(__APPLE__) && TARGET_OS_IPHONE && BB_METAL_BACKEND
++    // The intermediate MetalFX surface is smaller than the physical panel.
++    // Only material passes call this function. Keep UI, shadow samplers and
++    // post effects at their own LOD, and never sharpen twice on the HD path.
++    static const bool enhanced = [] {
++        const auto* enabled = std::getenv("BB_MINI_HYBRID_DETAIL");
++        return enabled && !std::strcmp(enabled, "1");
++    }();
++    if (enhanced && Scaled() && target_width == 1544 && target_height == 1008) {
++        // Geometric mean of 1544 and 2316. Half the way in mip levels.
++        output = 1891.f;
++    }
++#endif
+     return render > 0.0f && render < output ? std::log2(render / output) : 0.0f;
+ }
+ 
+@@ -1988,31 +2013,45 @@
+             }
+         }
+         if (ok4) {
+-            if (BbSettings::Get().upscaler != BbSettings::UpscalerTaa) {
+-                ExtraSharpen(vk::Image(output_image), false, ow, oh, use_metalfx ? 0.0f : 1.0f);
++            bool resolved = false;
++#if defined(__APPLE__) && TARGET_OS_IPHONE && BB_METAL_BACKEND
++            if (use_metalfx && MetalFrameOn() && ((ow == 2316 && oh == 1512) ||
++                (ow == 1654 && oh == 1080) || (ow == 1544 && oh == 1008))) {
++                const auto& settings = BbSettings::Get();
++                resolved = MiniResolvePanel(
++                    static_cast<VkCommandBuffer>(cmdbuf),
++                    reinterpret_cast<void*>(static_cast<VkImage>(vk::Image(output_image))),
++                    reinterpret_cast<void*>(static_cast<VkImage>(vk::Image(ui_image))),
++                    settings.sharpen ? settings.sharpness.load() : 0.0f);
+             }
+-            barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
+-                    vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eGeneral,
+-                    vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferRead);
+-            barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
+-                    vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eGeneral,
+-                    vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferWrite);
+-            const vk::ImageBlit region{
+-                .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+-                .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
+-                                         vk::Offset3D{s32(ow), s32(oh), 1}},
+-                .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+-                .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
+-                                         vk::Offset3D{s32(ow), s32(oh), 1}},
+-            };
+-            ActiveStreamEncoder().BlitImage(cmdbuf, vk::Image(output_image),
+-                                            vk::ImageLayout::eGeneral, vk::Image(ui_image),
+-                                            vk::ImageLayout::eGeneral, {&region, 1},
+-                                            vk::Filter::eNearest);
+-            barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
+-                    vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eBlit,
+-                    vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eGeneral,
+-                    vk::PipelineStageFlagBits2::eColorAttachmentOutput, color_access);
++#endif
++            if (!resolved) {
++                if (BbSettings::Get().upscaler != BbSettings::UpscalerTaa) {
++                    ExtraSharpen(vk::Image(output_image), false, ow, oh, use_metalfx ? 0.0f : 1.0f);
++                }
++                barrier(vk::Image(output_image), vk::ImageAspectFlagBits::eColor,
++                        vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eGeneral,
++                        vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferRead);
++                barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
++                        vk::ImageLayout::eGeneral, all, rw, vk::ImageLayout::eGeneral,
++                        vk::PipelineStageFlagBits2::eBlit, vk::AccessFlagBits2::eTransferWrite);
++                const vk::ImageBlit region{
++                    .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++                    .srcOffsets = std::array{vk::Offset3D{0, 0, 0},
++                                             vk::Offset3D{s32(ow), s32(oh), 1}},
++                    .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
++                    .dstOffsets = std::array{vk::Offset3D{0, 0, 0},
++                                             vk::Offset3D{s32(ow), s32(oh), 1}},
++                };
++                ActiveStreamEncoder().BlitImage(cmdbuf, vk::Image(output_image),
++                                                vk::ImageLayout::eGeneral, vk::Image(ui_image),
++                                                vk::ImageLayout::eGeneral, {&region, 1},
++                                                vk::Filter::eNearest);
++                barrier(vk::Image(ui_image), vk::ImageAspectFlagBits::eColor,
++                        vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eBlit,
++                        vk::AccessFlagBits2::eTransferWrite, vk::ImageLayout::eGeneral,
++                        vk::PipelineStageFlagBits2::eColorAttachmentOutput, color_access);
++            }
+             reset = false;
+             dispatched_last_frame = true;
+             if (const int dump = DumpFrame(); dump >= 0) {
+@@ -2432,6 +2471,8 @@
+         .hdr = hdr,
+         .jitter = {sign * jitter[0], sign * jitter[1]},
+         .reset = reset,
++        .near_plane = camera_motion.Near(),
++        .fov_radians = camera_motion.VerticalFov(),
+     });
+     PublishMetalFxProblem(metalfx->Problem());
+     if (!ok && metalfx->Fatal()) {
+--- a/gpu/shim/bbport_frame_rate.cpp
++++ b/gpu/shim/bbport_frame_rate.cpp
+@@ -24,8 +24,12 @@
+ #include "cpu/bbcpu.h"
+ #include "platform.h"
+ 
++#if defined(__APPLE__)
++#include <TargetConditionals.h>
++#endif
+ #include <sys/mman.h>
+ #include <unistd.h>
++#include <cerrno>
+ #include <algorithm>
+ #include <atomic>
+ #include <cmath>
+@@ -69,6 +73,7 @@
+ int base_rate = 0;               /// the launched mode's rate (with BB_FPS_LIMIT)
+ std::atomic<int> live_limit{0};
+ 
++static void UpdateFrameValues(float dt);
+ /// The pacer at the main loop's step (rdi: it): this frame's values.
+ void PS4_SYSV_ABI FrameStep(u64 pacer) {
+     const float measured = *reinterpret_cast<const float*>(pacer + 0x264);
+@@ -86,7 +91,10 @@
+         smoothed = smoothed > 0.0f ? smoothed + smooth * (dt - smoothed) : dt;
+         dt = std::clamp(smoothed, live->shortest, Frame30);
+     }
+-    const float frames = dt * 30.0f; // the frame's length in 30 FPS frames
++    UpdateFrameValues(dt);
++}
++static void UpdateFrameValues(float dt) {
++    const float frames = dt * 30.0f; // the frame step expressed at 30 Hz
+     live->dt = dt;
+     const float decay95 = std::pow(0.95f, frames);
+     for (float& d : live->decay95) d = decay95;
+@@ -271,6 +279,88 @@
+     return true;
+ }
+ 
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++// This branch only runs after the player has finished a frame early.
++// Its original first argument to minss is the frame budget in seconds.
++// The second is the time left. Leave a tail for timer coalescing, and
++// always let the game re-query gettimeofday and decide when to advance.
++static void MiniPacerRest(float left) {
++    if (!(left > .00055f && left <= .034f)) return;
++    const auto us = static_cast<unsigned>(left * 1000000.0f);
++    if (us <= 550) return;
++    const int saved = errno;
++    usleep(std::min(2800u, us - 280u));
++    errno = saved;
++}
++// Keep only a bounded fraction of a late frame. Three ticks per microsecond
++// represent 30 Hz exactly. No delay or credit survives a pause or clock jump.
++struct MiniDeadlines {
++    u64 previous=0;
++    unsigned debt3=0,prior=0;
++    u64 Target(u64 stamp,u64 now,u64 nominal,unsigned slack) {
++        if(!slack || (nominal!=33333 && nominal!=33334) || !stamp ||
++           now<stamp || now-stamp>50000u || slack>6000u) {
++            previous=0;debt3=prior=0;
++            return nominal;
++        }
++        const auto elapsed=stamp-previous;
++        previous=stamp;
++        if(prior!=slack || elapsed<26000 || elapsed>50000) {
++            prior=slack;debt3=0;
++            return nominal;
++        }
++        // Catch up only time that was actually lost. Never advance the
++        // world outside a real frame or spend a full frame of backlog.
++        const unsigned spent=debt3+3u*static_cast<unsigned>(elapsed);
++        debt3=spent>100000u?std::min(slack*3u,spent-100000u):0u;
++        return std::min<u64>(nominal,(100000u-debt3+2u)/3u);
++    }
++};
++static u64 PS4_SYSV_ABI MiniNextDeadline(u64 stamp, u64 now, u64 nominal) {
++    static thread_local MiniDeadlines d;
++    return d.Target(stamp,now,nominal,5200);
++}
++static bool MiniInstallDeadlines(const u8* bytes, size_t size) {
++    // Anchor only the final wait target. Leave the entry, branch to skip
++    // the wait, vblank handling and the game's 1/30 s step unchanged.
++    constexpr u8 segment[]={0x8b,0x55,0xbc,0x41,0x8a,0x84,0x24,0x73,0x02,0x00,0x00,0x08,
++        0xc2,0x0f,0x85,0xff,1,0,0,0x49,0x8b,0x7c,0x24,0x20,0x48,0x89,0xf0,0x48,0x29,0xf8};
++    if(0x2034a53+sizeof(segment)>size || std::memcmp(bytes+0x2034a53,segment,sizeof(segment)))return false;
++    Emitter e;
++    // Original rdi = previous frame's final sample. rsi is now, rcx is
++    // the game's requested wait target in microseconds.
++    for(unsigned i=19;i<24;++i)e.Bytes({segment[i]});
++    e.SaveVolatile();e.SaveXmm();
++    e.Bytes({0x48,0x89,0xca}); // pass original target as argument 3
++    e.CallAbs(reinterpret_cast<const void*>(&MiniNextDeadline));
++    // SaveVolatile stores rcx eight slots above saved r12. Restore the
++    // registers with just that one local microsecond target adjusted.
++    e.Bytes({0x49,0x89,0x44,0x24,0x40});
++    e.RestoreXmm();e.RestoreVolatile();
++    e.JmpAbs(image_base+0x2034a6b);
++    return Detour(0x2034a66,segment+19,5,e);
++}
++static bool MiniInstallRest(const u8 *image, size_t size) {
++    // The sole pure polling branch. Leave the other (already sleeping) path alone.
++    constexpr u8 loop[] = {0xc5,0xe2,0x5d,0xc0,0xc5,0xf8,0x2e,0xc1,0x0f,0x86,0x57,0x01,0,0,
++                           0x31,0xf6,0x4c,0x89,0xf7,0xe8,0x20,0x9c,0xb8,0};
++    constexpr u8 args[] = {0x31,0xf6,0x4c,0x89,0xf7};
++    constexpr float positive=1e6f,negative=-1e6f;
++    if(size < 0x49293a4 || std::memcmp(image+0x2034af0,loop,sizeof(loop)) ||
++       std::memcmp(image+0x492938c,&positive,4) || std::memcmp(image+0x49293a0,&negative,4))
++        return false;
++    Emitter e;
++    // At a normal call boundary. xmm0 is the clamped interval. Both calls
++    // have the same volatile registers, the original arguments are set last.
++    e.SaveVolatile();
++    e.CallAbs(reinterpret_cast<const void*>(&MiniPacerRest));
++    e.RestoreVolatile();
++    for (const auto b:args) e.Bytes({b});
++    e.JmpAbs(image_base+0x2034b03);
++    return Detour(0x2034afe,args,sizeof(args),e);
++}
++#endif
++
+ /// The pacer's mode, after the game chose it (0x203493d, `lea r15, [r12 + 0x268]`; r12 the
+ /// pacer): one vblank (+0x10), no flip skipping (+0x14), the shortest frame as the frame time
+ /// target (+0x18), no vblank counts to wait for (+0x268, +0x26c).
+@@ -389,7 +479,7 @@
+ }
+ } // namespace
+ 
+-void PatchImage(unsigned char* image, std::uint64_t) {
++void PatchImage(unsigned char* image, std::uint64_t image_size) {
+     // BB_FPS (run.sh, the launcher's frame rate): uncap (default), 60 or 90 (the same, at most that
+     // many frames a second), 30 (the game's own). BB_FRAME_HOOKS=0: the community's frame rate
+     // patches instead (scripts/patches.py; comparisons).
+@@ -419,23 +509,60 @@
+     }
+     live->shortest = 1.0f / float(rate);
+     base_rate = rate;
+-    // The core first: without all three the game keeps its own frame rate.
+-    if (!(HookPacerMode() && HookPacerLate() && HookStep())) {
++    // At a fixed 30 Hz the bounds in FrameStep are identical. Preserve
++    // the one-vblank pacer and its late-frame handling. Never modify the
++    // constant step when the game's own step is bit-identical.
++    bool fixed = false;
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++    if (rate == 30 && mode == 60 && bbcpu_enabled() && !std::getenv("BB_CLOTH_STIFFNESS")) {
++        const auto* fi = std::getenv("BB_MINI_FRAMEGEN");
++        const auto* choice = std::getenv("BB_MINI_FIXED30");
++        if (fi && !std::strcmp(fi,"1") && choice && !std::strcmp(choice,"1")) {
++            auto is30 = [&](std::uint64_t off, unsigned char disp) {
++                const u8 original[] = {0xc7,0x45,disp,0x89,0x88,0x08,0x3d};
++                return off + sizeof(original) <= image_size &&
++                       !std::memcmp(image + off, original, sizeof(original));
++            };
++            if(is30(0x2018e36,0xc8) && is30(0x17f9b71,0xb8) && is30(0x1572a7d,0xd0))
++                fixed=true;
++        }
++    }
++#else
++    (void)image_size;
++#endif
++    if (fixed) UpdateFrameValues(Frame30);
++    if (!(HookPacerMode() && HookPacerLate() && (fixed || HookStep()))) {
+         std::printf("Frame rate: the game's frame pacer is not the expected code: 30 FPS\n");
+         mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
+         return;
+     }
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++    const auto* rest = std::getenv("BB_MINI_EARLY_WAIT");
++    if (fixed && rest && !std::strcmp(rest,"1")) {
++        const bool ready = MiniInstallRest(image,image_size);
++        const auto* headroom = std::getenv("BB_MINI_DEADLINE");
++        const bool trim = ready && headroom && !std::strcmp(headroom,"3") &&
++                          MiniInstallDeadlines(image,image_size);
++        std::printf("BB Mini: early wait %d, deadline recovery %d\n",int(ready),int(trim));
++    }
++#endif
+     unlocked = true;
+     BbSettings::SetLiveFpsLimit(SetLimit);
+-    int steps = HookFixedStep(0x17f9b71, -0x48) + HookFixedStep(0x1572a7d, -0x30);
++    int steps = fixed ? 0 : HookFixedStep(0x17f9b71, -0x48) + HookFixedStep(0x1572a7d, -0x30);
+     const int run = HookRunSpeed();
+     const bool cloth = HookClothStiffness();
+     if (!cloth) {
+         std::printf("Frame rate: Havok's cloth stiffness is not the expected code: the cloth keeps the "
+                     "game's stiffness per solve\n");
+     }
+-    int redirected = 0;
++    int redirected = 0, preserved = 0;
+     for (const Redirect& r : Redirects) {
++        const size_t n=(r.value==offsetof(Live, decay95)) ? sizeof(live->decay95) : sizeof(float);
++        if (fixed && r.constant+n<=image_size && r.value+n<=sizeof(*live) &&
++            !std::memcmp(image+r.constant,reinterpret_cast<const u8*>(live)+r.value,n)) {
++            ++preserved;
++            continue;
++        }
+         if (RedirectOperand(r)) {
+             ++redirected;
+         } else {
+@@ -443,6 +570,11 @@
+         }
+     }
+     mprotect(stub_page, StubPageSize, PROT_READ | PROT_EXEC);
++    if(fixed){
++        std::printf("BB Mini: fixed 30 code path %d with %d original constants, %d adjusted, %zu total, one vblank pacer, size %llu\n",
++                   fixed,preserved,redirected,std::size(Redirects),(unsigned long long)image_size);
++        return;
++    }
+     std::printf("Frame rate: free (hooks, no patches): the game steps by each frame's time "
+                 "(1/%.0f..1/30 s); %d fixed steps, %d of %zu per-frame values follow the frame's "
+                 "time, the run's wall check %s\n",
+@@ -455,6 +587,10 @@
+     return unlocked.load(std::memory_order_relaxed);
+ }
+ void SetLimit(int fps) {
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++    // Keep the simulation in range for this device's two presents per frame.
++    if (auto* v=std::getenv("BB_MINI_FRAMEGEN"); v && *v=='1') fps=30;
++#endif
+     live_limit.store(fps, std::memory_order_relaxed);
+     if (!unlocked.load(std::memory_order_relaxed) || !live) {
+         return;
+--- a/gpu/shim/bbport_metalfx.h
++++ b/gpu/shim/bbport_metalfx.h
+@@ -46,6 +46,7 @@
+     float motion_scale_x, motion_scale_y; ///< 1: pixels, previous minus current position
+     bool reset;
+     bool depth_reversed;
++    float near_plane = 0.1f, fov_radians = 1.f;
+     /// Asynchronous (both set): the GPU waits until `wait_event` (an id<MTLSharedEvent>, a
+     /// Vulkan timeline) reaches `wait_value` before reading the inputs, and sets `signal_event`
+     /// to `signal_value` when the output is written; nothing waits on the CPU. A failed command
+--- a/gpu/shim/bbport_metalfx.mm
++++ b/gpu/shim/bbport_metalfx.mm
+@@ -13,6 +13,10 @@
+ #include <dlfcn.h>
+ #include <mutex>
+ 
++#if TARGET_OS_IPHONE
++extern void MiniStageInterpolation(id<MTLCommandBuffer>,id<MTLTexture>,id<MTLTexture>,
++        id<MTLTexture>,const BbMetalFx::Config&,const BbMetalFx::Frame&);
++#endif
+ namespace BbMetalFx {
+ 
+ namespace {
+@@ -339,6 +343,10 @@
+         scaler.reset = frame.reset;
+         scaler.depthReversed = frame.depth_reversed;
+         [scaler encodeToCommandBuffer:cmd];
++#if TARGET_OS_IPHONE
++        if (!impl->config.hdr)
++            MiniStageInterpolation(cmd,output,depth,motion,impl->config,frame);
++#endif
+         return true;
+     }
+ }
+--- a/gpu/shim/bbport_overlay.cpp
++++ b/gpu/shim/bbport_overlay.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ #include "bbport_game_hooks.h"
++#include "bbport_toggles.h"
+ #include "bbport_overlay.h"
+ #include "bbport_touch_controls.h"
+ 
+@@ -22,6 +23,25 @@
+ #include <sys/resource.h>
+ #include <thread>
+ #ifdef __APPLE__
++#include <TargetConditionals.h>
++#if TARGET_OS_IPHONE && defined(BB_METAL_BACKEND)
++extern "C" bool bb_mini_meter(float*,float*);
++extern "C" uint32_t bb_mini_surface();
++extern "C" bool bb_mini_display(float*,float*);
++#define BB_MINI_PAD 1
++extern "C" uint64_t bb_mini_pad_state(void);
++extern "C" int bb_mini_memory_read(uint64_t*,uint64_t*);
++extern "C" int bb_mini_pad_info(uint32_t,char*,int,int);
++extern "C" int bb_mini_pad_map(uint32_t,int);
++// Only the isolated comparison target supplies a sequence. The renderer
++// applies each step on its own thread, just like its interactive menu.
++static std::atomic<int> miniComparePending{-1};
++extern "C" void bb_mini_compare_mask(int mask) {
++    if (!std::getenv("BB_MINI_VERIFY") || !std::getenv("BB_TEX_SELF")) return;
++    if (mask==0xbf || mask==0x9f || mask==0x98 || mask==0x10 || mask==0x18 || mask==0x90)
++        miniComparePending.store(mask);
++}
++#endif
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <dlfcn.h>
+ #include <objc/message.h>
+@@ -187,7 +207,11 @@
+ float frame_ms_history[FrameHistory]{};
+ int frame_ms_next = 0;
+ 
+-enum Tab { TabGraphics, TabGame, TabAdvanced, TabCount };
++enum Tab { TabGraphics, TabGame, TabAdvanced,
++#if defined(BB_MINI_PAD)
++    TabPad,
++#endif
++    TabCount };
+ int tab = TabGraphics;
+ const char* help_text = nullptr; // the focused or hovered row's explanation (footer)
+ 
+@@ -293,7 +317,7 @@
+ /// A card: a rounded panel of rows, with an optional heading above it.
+ bool BeginCard(const char* id, const char* heading = nullptr) {
+     if (heading) {
+-        ImGui::PushFont(font_heading, ImGui::GetFontSize() * 1.1f);
++        ImGui::PushFont(font_heading, ImGui::GetFontSize() / ImGui::GetStyle().FontScaleMain * 1.1f);
+         ImGui::PushStyleColor(ImGuiCol_Text, Theme::Gold);
+         ImGui::TextUnformatted(heading);
+         ImGui::PopStyleColor();
+@@ -598,6 +622,12 @@
+ void FpsLimitSetting() {
+     const float width = S(220);
+     Row(LT("graphics.fpsLimit"), width);
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++    if (auto* mode=std::getenv("BB_MINI_FRAMEGEN"); mode && *mode=='1'){
++        ImGui::TextUnformatted("30 FPS  +  MetalFX FI");
++        return;
++    }
++#endif
+     int v = std::atoi(BbSettings::Launcher(BbSettings::LauncherFpsLimit).c_str());
+     ImGui::SetNextItemWidth(width);
+     bool changed = ImGui::SliderInt("##fpslimit", &v, 0, 480, v == 0 ? LT("common.off") : "%d",
+@@ -621,6 +651,23 @@
+ /// run.sh sizes the game's memory, plus the renderer's (measured). The launcher shows the same
+ /// (bloodborne-launcher src/lib/data/memory.ts): keep the two in step.
+ void MemoryEstimate() {
++#if defined(BB_MINI_PAD)
++    {
++        static double last=-10.0;
++        static uint64_t used=0,physical=0;
++        const double now=ImGui::GetTime();
++        if(now-last>1.0){ if(!bb_mini_memory_read(&used,&physical))used=physical=0;last=now; }
++        if(physical>0){
++            char text[64];
++            std::snprintf(text,sizeof(text),"%llu / %llu MiB",
++                          static_cast<unsigned long long>(used>>20),
++                          static_cast<unsigned long long>(physical>>20));
++            Row("应用占用 / 设备内存",ImGui::CalcTextSize(text).x);
++            ImGui::TextColored(Theme::MutedForeground,"%s",text);
++        }
++        return;
++    }
++#endif
+     const auto& s = BbSettings::Get();
+     const auto out = BbSettings::CurrentOutput();
+     int w = out.width, h = out.height;
+@@ -688,15 +735,19 @@
+             Store(s.output_res, BbSettings::PackSize(kept), true);
+         }
+         const auto list = BbSettings::Outputs(s.aspect);
+-        static std::array<std::string, 12> texts;
+-        static std::array<const char*, 12> outputs{};
+-        for (int i = 0; i < list.count; ++i) {
++        // The mini's Auto aspect exposes thirteen sizes including the panel.
++        // Keep storage for labels and pointers tied to the full output list.
++        constexpr auto capacity = std::tuple_size_v<decltype(list.sizes)>;
++        static std::array<std::string, capacity> texts;
++        static std::array<const char*, capacity> outputs{};
++        const int count = std::clamp(list.count, 0, int(capacity));
++        for (int i = 0; i < count; ++i) {
+             texts[i] = std::to_string(list.sizes[i].width) + " × " + std::to_string(list.sizes[i].height);
+             outputs[i] = texts[i].c_str();
+         }
+-        int output = std::max(0, list.IndexOf(BbSettings::CurrentOutput()));
++        int output = count > 0 ? std::clamp(list.IndexOf(BbSettings::CurrentOutput()), 0, count - 1) : 0;
+         const bool output_changed =
+-            Choice(LT("graphics.outputRes"), outputs.data(), list.count, &output,
++            count > 0 && Choice(LT("graphics.outputRes"), outputs.data(), count, &output,
+                    T(BbSettings::FixedRenderSession() ? "output.fixedHint" : "output.liveHint"));
+         if (output_changed) {
+             Store(s.output_res, BbSettings::PackSize(list.sizes[output]), true);
+@@ -952,6 +1003,84 @@
+ 
+ // ---- The menu -----------------------------------------------------------------------------------
+ 
++#if defined(BB_MINI_PAD)
++static uint32_t shown_pad=0;
++static unsigned pad_count=0,pad_steps[4]{};
++static unsigned test_held=0;
++static int last_physical=-1;
++static int last_logical=-1;
++static double last_press=-10.0;
++static void ResetPadTest(uint32_t joy) {
++    shown_pad=joy;pad_count=0;test_held=0;last_physical=last_logical=-1;last_press=-10.0;
++}
++// Test mode owns only face inputs and the horizontal d-pad. Shoulders and the
++// menu chord stay available. All face events remain local to the overlay.
++static bool MiniPadEvent(const SDL_Event& e, bool down, int position) {
++    if (!menu_open || tab!=TabPad) return false;
++    uint64_t state=bb_mini_pad_state();
++    uint32_t joy=uint32_t(state>>16);
++    if(joy!=shown_pad)ResetPadTest(joy);
++    const int raw=e.gbutton.button;
++    if(raw>=0 && raw<4) {
++        if(down && joy && joy==e.gbutton.which){
++            test_held |= 1u<<raw;
++            last_physical=raw;last_logical=position;
++            last_press=ImGui::GetTime();
++            if(pad_count==4){for(int j=0;j<3;j++)pad_steps[j]=pad_steps[j+1];--pad_count;}
++            pad_steps[pad_count++]=position;
++        }else if(!down && joy==e.gbutton.which){
++            test_held &= ~(1u<<raw);
++        }
++        if(!down)ImGui::GetIO().AddKeyEvent(KeyFromGamepad(position),false);
++        return true;
++    }
++    if (raw==SDL_GAMEPAD_BUTTON_DPAD_LEFT || raw==SDL_GAMEPAD_BUTTON_DPAD_RIGHT) {
++        if(down && joy && joy==e.gbutton.which && !test_held) {
++            int choice=int((state>>8)&255);
++            bb_mini_pad_info(joy,nullptr,0,(choice+(raw==SDL_GAMEPAD_BUTTON_DPAD_RIGHT?1:4))%5);
++            ResetPadTest(joy);
++        }
++        if(!down)ImGui::GetIO().AddKeyEvent(KeyFromGamepad(raw),false);
++        return true;
++    }
++    return false;
++}
++static void PadTab(){
++    char name[160]={};
++    uint64_t state=bb_mini_pad_state();
++    const uint32_t joy=uint32_t(state>>16);
++    if(joy!=shown_pad)ResetPadTest(joy);
++    int mode=bb_mini_pad_info(joy,name,sizeof(name),-1);
++    static const char* layouts[]={"自动","标准","互换 A/B","互换 X/Y","两组互换"};
++    static const char* labels[]={"下方   A  →  ×","右侧   B  →  ○","左侧   X  →  □","上方   Y  →  △"};
++    static const char* ps[]={"×","○","□","△"};
++    if(BeginCard("##physical","实体手柄")){
++        if(mode<0)ImGui::TextUnformatted("请先连接手柄");
++        else {
++            ImGui::TextUnformatted(name); ImGui::SameLine(0,S(24));
++            ImGui::TextColored(Theme::Gold,"%s%s%s%s",layouts[mode],mode==0?"（":"",mode==0?layouts[1+int(state&3)]:"",mode==0?"）":"");
++        }
++        ImGui::TextWrapped("用方向键左右切换校正。按下面键，查看游戏收到的按键。");
++        ImGui::Dummy(ImVec2(0,S(4)));
++        ImGui::TextColored(Theme::Gold,"按键测试"); ImGui::SameLine(0,S(10));
++        if(!pad_count)ImGui::TextDisabled("等待输入");
++        else for(unsigned i=0;i<pad_count;i++){
++            if(i)ImGui::SameLine(0,S(14));
++            if(i+1==pad_count)ImGui::TextColored(Theme::Gold,"%s",ps[pad_steps[i]]);
++            else ImGui::TextUnformatted(ps[pad_steps[i]]);
++        }
++        ImGui::Dummy(ImVec2(0,S(3)));
++        for(int i=0;i<4;i++){
++            if(i)ImGui::SameLine(0,S(18));
++            bool hit=last_logical==i && (test_held || ImGui::GetTime()-last_press<1.8);
++            ImGui::TextColored(hit?Theme::Gold:Theme::MutedForeground,"%s",labels[i]);
++        }
++    }
++    EndCard();
++}
++
++#endif
++
+ void Menu() {
+     const ImGuiViewport* viewport = ImGui::GetMainViewport();
+     const float width = std::min(S(760), viewport->WorkSize.x - S(32));
+@@ -976,9 +1105,15 @@
+     const bool keys_for_tabs = !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive();
+     if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) ||
+         (keys_for_tabs && ImGui::IsKeyPressed(ImGuiKey_Q, false))) {
++#if defined(BB_MINI_PAD)
++        ResetPadTest(0);
++#endif
+         tab = (tab + TabCount - 1) % TabCount;
+     } else if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) ||
+                (keys_for_tabs && ImGui::IsKeyPressed(ImGuiKey_E, false))) {
++#if defined(BB_MINI_PAD)
++        ResetPadTest(0);
++#endif
+         tab = (tab + 1) % TabCount;
+     }
+     // Circle (B) leaves the menu when nothing is being edited.
+@@ -987,13 +1122,18 @@
+     }
+ 
+     // Header: the title in the launcher's display face, the frame rate in a pill.
+-    ImGui::PushFont(font_heading, ImGui::GetFontSize() * 1.55f);
++    ImGui::PushFont(font_heading, ImGui::GetFontSize() / ImGui::GetStyle().FontScaleMain * 1.55f);
+     ImGui::TextUnformatted(T("menu.heading"));
+     ImGui::PopFont();
+     {
+         char fps[64];
+         std::snprintf(fps, sizeof(fps), "%.0f FPS  %.1f ms",
+                       frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f, frame_ms_avg);
++#if defined(BB_MINI_PAD)
++        float real=0.f,added=0.f;
++        if(bb_mini_display(&real,&added) && real>0)
++            std::snprintf(fps,sizeof(fps),"真实 %.0f  显示 %.0f FPS",real,real+added);
++#endif
+         const ImVec2 size = ImGui::CalcTextSize(fps);
+         const float pad = S(10);
+         ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - size.x - pad * 2.0f);
+@@ -1011,7 +1151,11 @@
+ 
+     // The tab row: the chosen tab bright, with a gold line under it.
+     const char* tab_names[TabCount] = {T("launcher.graphics.title"), T("launcher.game.title"),
+-                                       T("launcher.advanced.title")};
++                                       T("launcher.advanced.title")
++#if defined(BB_MINI_PAD)
++                                       ,"手柄"
++#endif
++                                       };
+     {
+         const ImVec2 start = ImGui::GetCursorScreenPos();
+         for (int i = 0; i < TabCount; ++i) {
+@@ -1053,6 +1197,9 @@
+     switch (tab) {
+     case TabGraphics: GraphicsTab(); break;
+     case TabGame: GameTab(); break;
++#if defined(BB_MINI_PAD)
++    case TabPad: PadTab(); break;
++#endif
+     default: AdvancedTab(); break;
+     }
+     ImGui::EndChild();
+@@ -1113,8 +1260,15 @@
+ 
+     ImGui::Dummy(ImVec2(0, S(2)));
+     const bool keys = keyboard_buttons.load(std::memory_order_relaxed);
+-    HintItem(keys ? "Enter" : ButtonName("✕", "A"), T("hints.select"));
+-    HintItem(keys ? "Esc" : ButtonName("○", "B"), T("hints.back"));
++#if defined(BB_MINI_PAD)
++    if(tab==TabPad){
++        HintItem("← →","切换校正");
++    } else
++#endif
++    {
++        HintItem(keys ? "Enter" : ButtonName("✕", "A"), T("hints.select"));
++        HintItem(keys ? "Esc" : ButtonName("○", "B"), T("hints.back"));
++    }
+     HintItem(keys ? "Q E" : ButtonName("L1 R1", "LB RB"), T("hints.tabs"));
+     HintItem(keys ? "F1" : "L3+R3", T("hints.close"));
+     ImGui::NewLine();
+@@ -1285,7 +1439,7 @@
+                      ImGuiWindowFlags_NoFocusOnAppearing);
+     // Every line centered: the title, the detail (wrapped at 60% of the screen) and the clock.
+     const float wrap = viewport->WorkSize.x * 0.6f;
+-    ImGui::PushFont(font_heading, ImGui::GetFontSize() * 1.2f);
++    ImGui::PushFont(font_heading, ImGui::GetFontSize() / ImGui::GetStyle().FontScaleMain * 1.2f);
+     CenteredText(TestTitle(), wrap);
+     ImGui::PopFont();
+     if (detail) {
+@@ -1327,10 +1481,49 @@
+ 
+ void FpsCounter() {
+     const auto& s = BbSettings::Get();
++    float execution_percent=-1.f,execution_ms=-1.f;
++    float real=-1.f,generated=-1.f;
++    bool fi=false;
++#if defined(__APPLE__) && TARGET_OS_IPHONE && defined(BB_METAL_BACKEND)
++    fi=bb_mini_display(&real,&generated);
++    const bool meter=bb_mini_meter(&execution_percent,&execution_ms);
++    if (miniComparePending.load(std::memory_order_relaxed)>=0 && BbGameHooks::HotEffects()) {
++        const int mask=miniComparePending.exchange(-1);
++        if(mask>=0) {
++            auto& opts=BbSettings::Get();
++            for(int e=0;e<BbSettings::GameEffectCount;++e) {
++                if (e!=BbSettings::EffectSsr && e!=4)opts.effects[e].store((mask>>e)&1);
++            }
++            BbGameHooks::ApplyGameEffects();
++            std::printf("BB Mini: compare look %d %.6f\n",mask,
++                static_cast<double>(clock_gettime_nsec_np(CLOCK_MONOTONIC))*1.e-9);
++        }
++    }
++    static const bool compare=[] {const char *v=std::getenv("BB_MINI_AA_TEST"); return v && *v=='1' && std::getenv("BB_MINI_VERIFY");}();
++    if (compare) {
++        const bool enabled=BbToggle::Experiment(1ull<<33);
++        if (s.effects[4].load()!=enabled) {
++            BbSettings::Get().effects[4].store(enabled);
++            BbGameHooks::ApplyGameEffects();
++            std::printf("BB Mini: game AA switched %d\n",int(enabled));
++        }
++    }
++#else
++    const bool meter=false;
++#endif
+     const ImGuiViewport* viewport = ImGui::GetMainViewport();
+     const bool big = s.fps_size == BbSettings::FpsBig;
+     const int position = std::clamp(s.fps_position.load(), 0, BbSettings::FpsPositionCount - 1);
+-    const float pad = S(14);
++#if defined(BB_MINI_PAD)
++    // Touch coordinates use screen height. Cross ends at .805h from the
++    // top, R3 starts .575h from the right. Leave both hit areas clear.
++    const bool touch_corner = big && position == BbSettings::FpsBottomRight && BbTouch::Shown();
++#else
++    constexpr bool touch_corner = false;
++#endif
++    const float vh = viewport->WorkSize.y;
++    const bool large_number = big && !touch_corner;
++    const float pad = touch_corner ? .018f * vh : S(14);
+     const float column = float(position % 3) * 0.5f; // left, center, right
+     const bool bottom = position >= BbSettings::FpsBottomLeft;
+     ImGui::SetNextWindowPos(
+@@ -1338,41 +1531,57 @@
+                bottom ? viewport->WorkPos.y + viewport->WorkSize.y - pad : viewport->WorkPos.y + pad),
+         ImGuiCond_Always, ImVec2(column, bottom ? 1.0f : 0.0f));
+     ImGui::SetNextWindowBgAlpha(big ? 0.78f : 0.6f);
+-    const float panel = big ? ImGui::CalcTextSize("FSR 4.1.1  3840 x 2160 > 3840 x 2160").x + S(24)
+-                            : ImGui::CalcTextSize("000 FPS  000.0 ms").x + S(16);
++    const float panel = touch_corner ? .51f * vh
++                      : big ? ImGui::CalcTextSize("FSR 4.1.1  3840 x 2160 > 3840 x 2160").x + S(24)
++                            : ImGui::CalcTextSize(fi?"Display 00.0  (+00.0 FI)":meter?"Metal  000.0 ms  100%":"000 FPS  000.0 ms").x + S(16);
+     ImGui::SetNextWindowSizeConstraints(ImVec2(panel, 0.0f), ImVec2(panel, FLT_MAX));
+     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, S(big ? Theme::Radius : 8.0f));
+-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, big ? ImVec2(S(12), S(8)) : ImVec2(S(8), S(4)));
+-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(S(6), S(2)));
+-    ImGui::Begin("##fps", nullptr,
++    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, touch_corner ? ImVec2(.012f * vh, .007f * vh)
++                                               : big ? ImVec2(S(12), S(8)) : ImVec2(S(8), S(4)));
++    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, touch_corner ? ImVec2(.008f * vh, .003f * vh)
++                                                              : ImVec2(S(6), S(2)));
++    ImGui::Begin(touch_corner ? "##fpsTouch" : "##fps", nullptr,
+                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
+                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
++    if (touch_corner) ImGui::PushFont(font_text, .022f * vh / ImGui::GetStyle().FontScaleMain);
+     if (position == BbSettings::FpsTopRight) {
+         fps_top_right_bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
+     }
+-    const float fps = frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f;
+-    const ImVec4 health = fps >= 55.0f ? Theme::Foreground : fps >= 30.0f ? Theme::Warning : Theme::PrimaryHover;
+-    // The number right-aligned in a three-digit slot: the label after it stays in place.
+-    if (big) {
+-        ImGui::PushFont(font_text, ImGui::GetFontSize() * 1.45f);
++    const float fps = fi ? std::max(0.f,real) : frame_ms_avg > 0.0f ? 1000.0f / frame_ms_avg : 0.0f;
++    const ImVec4 health = fps >= (fi ? 29.45f : 55.0f) ? Theme::Foreground : fps >= 30.0f ? Theme::Warning : Theme::PrimaryHover;
++    // Round the two sources first so the three visible numbers add up.
++    const float rounded_game = fi ? std::round(fps*10.f)*.1f : fps;
++    const float rounded_extra = fi ? std::round(generated*10.f)*.1f : 0.f;
++    if (large_number) {
++        ImGui::PushFont(font_text, ImGui::GetFontSize() / ImGui::GetStyle().FontScaleMain * 1.45f);
+     }
+     char number[16];
+-    std::snprintf(number, sizeof(number), "%.0f", std::min(fps, 999.0f));
+-    const float slot = ImGui::CalcTextSize("000").x;
++    std::snprintf(number, sizeof(number), fi ? "%.1f" : "%.0f", std::min(rounded_game, 999.0f));
++    const float slot = ImGui::CalcTextSize(fi ? "00.0" : "000").x;
+     const float left = ImGui::GetCursorPosX();
+     ImGui::SetCursorPosX(left + slot - ImGui::CalcTextSize(number).x);
+     ImGui::PushStyleColor(ImGuiCol_Text, health);
+     ImGui::TextUnformatted(number);
+     ImGui::PopStyleColor();
+-    if (big) {
++    if (large_number) {
+         ImGui::PopFont();
+     }
+-    ImGui::SameLine(left + slot + S(big ? 8 : 4));
++    ImGui::SameLine(left + slot + S(large_number ? 8 : 4));
+     ImGui::PushStyleColor(ImGuiCol_Text, Theme::MutedForeground);
+-    if (big) {
++    if (large_number) {
+         ImGui::AlignTextToFramePadding();
+     }
+-    ImGui::Text("FPS  %.1f ms", frame_ms_avg);
++    if(fi){
++        ImGui::TextUnformatted("Game FPS");
++        if (touch_corner) ImGui::SameLine(0.f, .017f * vh);
++        if(generated<0)ImGui::TextUnformatted("Display ...");
++        else ImGui::Text("Display %.1f  (+%.1f FI)",rounded_game+rounded_extra,rounded_extra);
++    }else ImGui::Text("FPS  %.1f ms", frame_ms_avg);
++    if (meter) {
++        if(!big) ImGui::Text("CPU  %.2f cores",CpuPercent()/100.f);
++        if(execution_ms>=0.f) ImGui::Text("Metal  %.1f ms  %.0f%%",execution_ms,execution_percent);
++        else ImGui::TextUnformatted("Metal  ...");
++    }
+     if (!big) {
+         ImGui::PopStyleColor();
+         ImGui::End();
+@@ -1387,15 +1596,27 @@
+                            : s.upscaler == BbSettings::UpscalerMetalFx ? "MetalFX"
+                                                                       : nullptr;
+     const auto output = BbSettings::CurrentOutput();
+-    // What runs it: the GPU path and the CPU path.
+-    ImGui::Text("%s  ·  %s", RendererName(), CpuName());
+-    // CPU use and the hottest die sensor (amber from 70 °C, red from 85 °C); without sensors, the
+-    // system's thermal state (amber when it throttles).
+-    ImGui::Text("CPU %.0f%%", CpuPercent());
+     const float celsius = Temperature();
+     const int thermal = ThermalState();
+     const char* name = ThermalName(thermal);
+-    if (celsius > 0.0f || name) {
++#if defined(BB_MINI_PAD)
++    // A device can enter a serious thermal state while the die sensor cools.
++    // Keep the OS reading separate from the sensor and the CPU time.
++    if (meter && name) {
++        if (thermal >= 2) ImGui::PushStyleColor(ImGuiCol_Text, Theme::Warning);
++        ImGui::Text("Thermal  %s", name);
++        if (thermal >= 2) ImGui::PopStyleColor();
++        if (touch_corner) ImGui::SameLine(0.f, .017f * vh);
++    } else
++#endif
++        ImGui::Text("%s  ·  %s", RendererName(), CpuName());
++    // CPU time and the hottest die sensor if available.
++#if defined(BB_MINI_PAD)
++    ImGui::Text("CPU %.2f cores", CpuPercent()/100.f);
++#else
++    ImGui::Text("CPU %.0f%%", CpuPercent());
++#endif
++    if (celsius > 0.0f || (name && !meter)) {
+         ImGui::SameLine(0.0f, 0.0f);
+         ImGui::TextUnformatted("  ·  ");
+         ImGui::SameLine(0.0f, 0.0f);
+@@ -1412,6 +1633,20 @@
+         }
+         ImGui::PopStyleColor();
+     }
++#if defined(BB_MINI_PAD)
++    // Describe the actual present surfaces. The final stage is a separate
++    // pass and must not be mistaken for the input size of interpolation.
++    const uint32_t surfaces = bb_mini_surface();
++    const unsigned intermediate = surfaces&65535u, panelHeight=(surfaces>>16)&32767;
++    const auto sceneHeight=s.active_render_height.load();
++    if (upscaler && intermediate && panelHeight && sceneHeight>0) {
++        if(intermediate==panelHeight)
++            ImGui::Text("%s  %up > %up",upscaler,unsigned(sceneHeight),intermediate);
++        else
++            ImGui::Text("%s  %up > %up %s %up",upscaler,unsigned(sceneHeight),intermediate,
++                        (surfaces>>31) ? ">" : "fit",panelHeight);
++    } else
++#endif
+     if (upscaler) {
+         ImGui::Text("%s  %d x %d > %d x %d", upscaler, s.active_render_width.load(), s.active_render_height.load(),
+                     output.width, output.height);
+@@ -1421,7 +1656,7 @@
+     ImGui::PopStyleColor();
+     // Frame times, newest on the right: bars above 1.5x the average in amber, 2x+ in red.
+     const float width = ImGui::GetContentRegionAvail().x;
+-    const float height = S(26);
++    const float height = touch_corner ? .022f * vh : S(26);
+     const ImVec2 a = ImGui::GetCursorScreenPos();
+     ImDrawList* draw = ImGui::GetWindowDrawList();
+     float top = 0.0f;
+@@ -1440,6 +1675,7 @@
+                             ImGui::GetColorU32(color));
+     }
+     ImGui::Dummy(ImVec2(width, height));
++    if (touch_corner) ImGui::PopFont();
+     ImGui::End();
+     ImGui::PopStyleVar(3);
+ }
+@@ -1569,7 +1805,7 @@
+     ImGui::PopStyleVar();
+     ImDrawList* draw = ImGui::GetWindowDrawList();
+ 
+-    ImGui::PushFont(font_heading, ImGui::GetFontSize() * 1.25f);
++    ImGui::PushFont(font_heading, ImGui::GetFontSize() / ImGui::GetStyle().FontScaleMain * 1.25f);
+     ImGui::TextUnformatted(title.c_str());
+     ImGui::PopFont();
+     ImGui::Dummy(ImVec2(0, S(4)));
+@@ -1800,7 +2036,7 @@
+     ImGui::PushStyleColor(ImGuiCol_Text, metal);
+     ImGui::TextUnformatted(T(notice->preview ? "trophies.preview" : "trophies.earned"));
+     ImGui::PopStyleColor();
+-    ImGui::PushFont(font_heading, ImGui::GetFontSize() * 1.1f);
++    ImGui::PushFont(font_heading, ImGui::GetFontSize() / ImGui::GetStyle().FontScaleMain * 1.1f);
+     ImGui::TextWrapped("%s", text->name);
+     ImGui::PopFont();
+     if (description[0]) {
+@@ -1896,11 +2132,19 @@
+                           "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                           "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"};
+         }
++        // The iPad target ships a static-weight OFL subset. Use the bundle
++        // resource for both text and headings, without depending on desktop paths.
++        if (const char* file = std::getenv("BB_MENU_FONT"); file && *file &&
++            (language == "zh-CN" || language == "zh-TW")) {
++            candidates.insert(candidates.begin(), file);
++        }
+         ImFontConfig cjk_config;
+         cjk_config.MergeMode = true;
+         for (const char* path : candidates) {
+             std::error_code error;
+             if (std::filesystem::exists(path, error) && io.Fonts->AddFontFromFileTTF(path, 18.0f, &cjk_config)) {
++                std::fprintf(stderr,"Menu: %s fallback loaded (%s)\n", BbText::Language(),
++                             std::strstr(path, "MenuHan.ttf") ? "MenuHan" : "system");
+                 return;
+             }
+         }
+@@ -2023,7 +2267,12 @@
+     if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_ADDED) {
+         const SDL_JoystickID id = event.type == SDL_EVENT_GAMEPAD_ADDED ? event.gdevice.which : event.gbutton.which;
+         const SDL_GamepadType type = SDL_GetGamepadTypeForID(id);
+-        xbox_buttons = type == SDL_GAMEPAD_TYPE_XBOX360 || type == SDL_GAMEPAD_TYPE_XBOXONE;
++        bool abxy = type == SDL_GAMEPAD_TYPE_XBOX360 || type == SDL_GAMEPAD_TYPE_XBOXONE;
++#if defined(BB_MINI_PAD)
++        const char* model=SDL_GetGamepadNameForID(id);
++        abxy |= model && std::strcmp(model,"GameSir-X5 Lite_S")==0;
++#endif
++        xbox_buttons=abxy;
+     }
+     switch (event.type) {
+     case SDL_EVENT_KEY_DOWN:
+@@ -2054,19 +2303,30 @@
+     case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+         const bool down = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+         if (down) keyboard_buttons = false;
++#if defined(BB_MINI_PAD)
++        const u8 button = u8(bb_mini_pad_map(event.gbutton.which,event.gbutton.button));
++        if (MiniPadEvent(event,down,button))return true;
++#else
+         const u8 button = event.gbutton.button;
++#endif
+         if (button == SDL_GAMEPAD_BUTTON_LEFT_STICK) {
+             l3_down = down;
+         } else if (button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
+             r3_down = down;
+         }
+-        if (down && l3_down && r3_down) {
++        if (down && l3_down && r3_down &&
++            (button==SDL_GAMEPAD_BUTTON_LEFT_STICK || button==SDL_GAMEPAD_BUTTON_RIGHT_STICK)) {
++#if defined(BB_MINI_PAD)
++            ResetPadTest(0);
++#endif
+             SetOpen(!is_open);
+             return true;
+         }
+         if (!is_open) {
+             // The game's text dialog: the pad types on the on-screen keyboard.
+-            return prompt_active ? KeyboardEvent(event) : false;
++            SDL_Event mapped=event;
++            mapped.gbutton.button=button;
++            return prompt_active ? KeyboardEvent(mapped) : false;
+         }
+         if (const ImGuiKey key = KeyFromGamepad(button); key != ImGuiKey_None) {
+             io.AddKeyEvent(key, down);
+--- a/gpu/shim/bbport_settings.cpp
++++ b/gpu/shim/bbport_settings.cpp
+@@ -14,6 +14,9 @@
+ #include <string_view>
+ #include <utility>
+ #include <vector>
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
+ #ifdef _WIN32
+ #include <io.h>
+ #else
+@@ -188,6 +191,23 @@
+         list.sizes[at] = size;
+         ++list.count;
+     };
++#if defined(__APPLE__) && TARGET_OS_IPHONE && defined(BB_METAL_BACKEND)
++    // A launcher-selected output is an exact size, even before SetMonitor.
++    // Do not round a 1544x1008 MetalFX surface to the 16:10 desktop preset or
++    // persist that replacement to the player's configuration on first present.
++    if (aspect == AspectAuto && std::getenv("BB_MINI_SPATIAL")) {
++        const char* value = std::getenv("BB_OUTPUT_RES");
++        static constexpr std::pair<std::string_view,OutputSize> supported[] = {
++            {"772x504",{772,504}}, {"1158x756",{1158,756}}, {"1544x1008",{1544,1008}},
++            {"1654x1080",{1654,1080}}, {"2316x1512",{2316,1512}}
++        };
++        if (value) {
++            for (const auto& [label,size] : supported) {
++                if (label == value) {insert(size); break;}
++            }
++        }
++    }
++#endif
+     if (aspect == AspectAuto && m.width > 0 && m.height > 0) {
+         insert(m);
+         // A screen of a ratio no group has (a phone: 2868x1320 is 2.17:1): its ratio at the usual
+--- a/gpu/shim/window.cpp
++++ b/gpu/shim/window.cpp
+@@ -185,6 +185,15 @@
+     const char* fullscreen = std::getenv("BB_FULLSCREEN");
+     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, fullscreen && fullscreen[0] == '1');
+     base_title = title;
++#if defined(__APPLE__) && !TARGET_OS_IPHONE
++    // Dedicated Mac QA session: no focus capture, no change to any iOS code path.
++    if (const char* qa=std::getenv("BB_MINI_MAC_TEST")) {
++        SDL_SetNumberProperty(props,SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER,1158);
++        SDL_SetNumberProperty(props,SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER,756);
++        SDL_SetBooleanProperty(props,SDL_PROP_WINDOW_CREATE_FOCUSABLE_BOOLEAN,false);
++        SDL_SetBooleanProperty(props,SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN,std::strcmp(qa,"hidden")==0);
++    }
++#endif
+     window = SDL_CreateWindowWithProperties(props);
+     SDL_DestroyProperties(props);
+     ASSERT_MSG(window, "Failed to create window: {}", SDL_GetError());
+@@ -374,6 +383,17 @@
+     // A game module's menu wants the mouse as a pointer (bbgpu_add_pointer_query).
+     const bool pointer = bbgpu_pointer_wanted() != 0;
+     SDL_Event event;
++#if defined(__APPLE__) && !TARGET_OS_IPHONE
++    if (std::getenv("BB_MINI_MAC_TEST")) {
++        static Uint64 pollAt=0;
++        if (SDL_GetTicks()>=pollAt) {
++            pollAt=SDL_GetTicks()+250;
++            if (auto* stop=std::getenv("BB_MINI_MAC_STOP");stop && std::remove(stop)==0) {
++                SDL_Event quit={};quit.type=SDL_EVENT_QUIT;SDL_PushEvent(&quit);
++            }
++        }
++    }
++#endif
+     while (SDL_PollEvent(&event)) {
+         if (FilteredByModule(&event, window)) {
+             continue;
+--- a/src/probe.c
++++ b/src/probe.c
+@@ -678,6 +678,10 @@
+     bb_image_base = (uint64_t)(uintptr_t)image;
+     /* Profiles of guest code (tools/recomp/profile.py) turn addresses into image offsets. */
+     printf("Image: game image at %#llx\n", (unsigned long long)bb_image_base);
++#if defined(BB_MINI_HOST)
++    extern void bb_mini_select_abi(void);
++    bb_mini_select_abi();
++#endif
+     runtime_native_load(bb_image_base);
+     if (fread(image, 1, size, f) != size || fgetc(f) != EOF) fail("incorrect memory image size");
+     fclose(f);
+--- a/src/runtime_game_lock.c
++++ b/src/runtime_game_lock.c
+@@ -25,6 +25,8 @@
+ #define OWNER 0xffffffffffull
+ #define WAITER (1ull << 40)
+ 
++/* A replay may test shorter spins without changing ownership or semaphore ordering. */
++static int lock_spins=SPINS;
+ static uint64_t image;
+ static uint64_t game(uint64_t offset, int count, uint64_t a, uint64_t b) {
+     const uint64_t args[3] = {a, b, 0};
+@@ -45,7 +47,7 @@
+         if (!owner || owner == self) {
+             if (__atomic_compare_exchange_n(word, &w, (w & ~OWNER) | self, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+                 return 0;
+-        } else if (spin < SPINS) {
++        } else if (spin < lock_spins) {
+             __builtin_arm_yield();
+         } else if (__atomic_compare_exchange_n(word, &w, w + WAITER, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+             /* Woken by unlock, which hands the mutex over (owner all ones). */
+@@ -66,6 +68,13 @@
+ }
+ 
+ void runtime_game_lock_load(uint64_t image_base) {
++    const char *tune=getenv("BB_MINI_LOCK_SPINS");
++    if (tune && getenv("BB_MINI_VERIFY")) {
++        if (!strcmp(tune,"0")) lock_spins=0;
++        if (!strcmp(tune,"8")) lock_spins=8;
++        if (!strcmp(tune,"24")) lock_spins=24;
++        if (!strcmp(tune,"48")) lock_spins=48;
++    }
+     const char *env = getenv("BB_GAME_LOCK");
+     if (env && *env == '0') return;
+     /* Their first instructions, checked: another build of the game keeps its own. */
+@@ -81,7 +90,7 @@
+     bbcpu_set_native(image_base + UNLOCK, (const void *)game_unlock);
+     bbcpu_recomp_exclude(image_base + LOCK, LOCK_SIZE);
+     bbcpu_recomp_exclude(image_base + UNLOCK, UNLOCK_SIZE);
+-    printf("Game lock: host version (spin %d, then the game's semaphore)\n", SPINS);
++    printf("Game lock: host version (spin %d, then the game's semaphore)\n", lock_spins);
+ }
+ #else
+ void runtime_game_lock_load(uint64_t image_base) { (void)image_base; }
+--- a/src/runtime_kernel.c
++++ b/src/runtime_kernel.c
+@@ -3,6 +3,9 @@
+  * use FreeBSD numbering; host errno values never reach the guest directly. */
+ #define _GNU_SOURCE
+ #include "runtime.h"
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
+ #include "cpu/bbcpu.h"
+ #include <stdatomic.h>
+ #include <stdio.h>
+@@ -253,6 +256,19 @@
+     if (name[0]==6 && (name[1]==7 || name[1]==3)) { /* hw.pagesize / hw.ncpu */
+         if (!oldlen) return fail_posix(EINVAL);
+         int32_t value=name[1]==7 ? PAGE : 7;
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++        /* Let the game's own pool sizing respond to a smaller CPU count in
++           isolated replays. Do not discard threads or rewrite affinities. */
++        if (name[1]==3 && getenv("BB_MINI_VERIFY")) {
++            const char *request=getenv("BB_MINI_GUEST_CORES");
++            if (request && request[0]>='4' && request[0]<='7' && !request[1]) {
++                value=request[0]-'0';
++                static _Atomic int seen;
++                if (!atomic_exchange_explicit(&seen,1,memory_order_relaxed))
++                    printf("BB Mini: guest requested CPU count, supplied %d\n",value);
++            }
++        }
++#endif
+         if (old) { if (*oldlen<4) return fail_posix(ENOMEM); memcpy(old,&value,4); }
+         *oldlen=4; return 0;
+     }
+--- a/src/runtime_memory.c
++++ b/src/runtime_memory.c
+@@ -183,6 +183,9 @@
+            ((prot & 4) ? (BB_IOS_IDENTITY ? 0 : PROT_EXEC)|PROT_READ : 0);
+ }
+ /* Direct memory occupies [0,POOL_SIZE) of the memfd, flexible memory [POOL_SIZE,+FLEX_SPAN). */
++#if BB_IOS_IDENTITY
++static void mini_label_open(uint64_t bytes);
++#endif
+ static int pool(void) {
+     if (pool_fd>=0) return 0;
+     pool_fd=bb_shared_memory("bb-guest-memory",POOL_SIZE+FLEX_SPAN);
+@@ -205,6 +208,7 @@
+             printf("Runtime: %" PRIu64 " MiB past the guest pool given back to the system\n",(uint64_t)(USER_MAX-tail)>>20);
+     }
+     backing_base=NULL;
++    mini_label_open(POOL_SIZE+FLEX_SPAN);
+ #else
+     void *view=mmap(NULL,POOL_SIZE+FLEX_SPAN,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_NORESERVE,pool_fd,0);
+     if (view==MAP_FAILED) return -1;
+@@ -1073,6 +1077,88 @@
+         else { __atomic_store_n(dst,*src,__ATOMIC_RELEASE); ++dst; ++src; --n; }
+     }
+ }
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Tiny device-local notification writes to the runtime's own shared file.
++// Pages are immutable mappings (not cached copies). The guest VMA is still
++// validated under the existing lock on every call. No unmap/eviction under
++// readers, no extra writes after the receiving thread has seen its label.
++#if BB_IOS_IDENTITY
++enum { MINI_PAGES=4096, MINI_BITS=14, MINI_HASH=1u<<MINI_BITS };
++struct MiniLabelPage { _Atomic uint64_t tag; unsigned char *base; };
++static struct MiniLabelPage mini_pages[MINI_HASH];
++static pthread_mutex_t mini_page_guard=PTHREAD_MUTEX_INITIALIZER;
++static _Atomic unsigned mini_pages_used;
++static _Atomic unsigned long long mini_hits,mini_misses,mini_rest;
++static _Atomic int mini_pages_enabled;
++static int mini_pages_trace;
++static uint64_t mini_file_size;
++static void mini_label_open(uint64_t bytes) {
++    const char *probe=getenv("BB_MINI_VERIFY"), *setting=getenv("BB_MINI_FENCES");
++    mini_file_size=bytes;
++    mini_pages_trace=probe && setting && setting[0];
++    // No duplicate payload: a maximum of 64 MiB of extra virtual addresses
++    // for the same underlying pages. Failure leaves the pwrite path available.
++    mini_pages_enabled=getpagesize()==(int)PAGE &&
++        (!mini_pages_trace || !strcmp(setting,"map") || !strcmp(setting,"cycle"));
++    if(mini_pages_trace)printf("BB Mini: label views %d limit %u pages\n",mini_pages_enabled,MINI_PAGES);
++}
++int mini_test_notifications(int on) {
++    const char* setting=getenv("BB_MINI_FENCES");
++    if(!mini_pages_trace || !setting || strcmp(setting,"cycle") || getpagesize()!=(int)PAGE)return 0;
++    atomic_store_explicit(&mini_pages_enabled, !!on, memory_order_release);
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC,&t);
++    printf("BB Mini: label switch %.6f %d %u %llu %llu\n",
++        (double)t.tv_sec+(double)t.tv_nsec/1.e9,!!on,atomic_load(&mini_pages_used),
++        atomic_load(&mini_hits),atomic_load(&mini_misses));
++    return 1;
++}
++static unsigned char *mini_page_lookup(uint64_t page) {
++    uint64_t key=1+page/PAGE;
++    size_t i=(key*UINT64_C(11400714819323198485))>>(64-MINI_BITS);
++    for(int n=0;n<MINI_HASH;++n,i=(i+1)&(MINI_HASH-1)){
++        struct MiniLabelPage *v=&mini_pages[i];
++        uint64_t match=atomic_load_explicit(&v->tag,memory_order_acquire);
++        if(match==key)return v->base;
++        if(match)continue;
++        if(atomic_load_explicit(&mini_pages_used,memory_order_relaxed)>=MINI_PAGES)return NULL;
++        pthread_mutex_lock(&mini_page_guard);
++        match=atomic_load_explicit(&v->tag,memory_order_acquire);
++        if(match && match!=key){pthread_mutex_unlock(&mini_page_guard);continue;}
++        if(!match && atomic_load_explicit(&mini_pages_used,memory_order_relaxed)<MINI_PAGES){
++            void *p=mmap(NULL,PAGE,PROT_READ|PROT_WRITE,MAP_SHARED,pool_fd,(off_t)page);
++            v->base=p==MAP_FAILED?NULL:p;
++            atomic_fetch_add_explicit(&mini_pages_used,1,memory_order_relaxed);
++            atomic_store_explicit(&v->tag,key,memory_order_release);
++        }
++        unsigned char *result=v->base;
++        pthread_mutex_unlock(&mini_page_guard);
++        return result;
++    }
++    return NULL;
++}
++static int mini_label_write(uint64_t off,const void *src,uint64_t n) {
++    unsigned char *page=NULL;
++    int candidate=(n==4 || n==8) && (off&(n-1))==0;
++    if(atomic_load_explicit(&mini_pages_enabled,memory_order_relaxed) && candidate && off<=mini_file_size && n<=mini_file_size-off){
++        int keep=errno;
++        page=mini_page_lookup(off&~(PAGE-1));
++        errno=keep;
++    }
++    if(mini_pages_trace){
++        unsigned long long tick=atomic_fetch_add_explicit(page?&mini_hits:candidate?&mini_misses:&mini_rest,1,memory_order_relaxed);
++        if(!(tick&16383u))printf("BB Mini: label tally %u %llu %llu %llu\n",
++            atomic_load_explicit(&mini_pages_used,memory_order_relaxed),
++            atomic_load_explicit(&mini_hits,memory_order_relaxed),
++            atomic_load_explicit(&mini_misses,memory_order_relaxed),
++            atomic_load_explicit(&mini_rest,memory_order_relaxed));
++    }
++    if(!page)return 0;
++    store_once(page+(off&(PAGE-1)),src,n);
++    return 1;
++}
++#endif
++
+ int runtime_memory_write_backing(uintptr_t address, const void *data, uint64_t size) {
+     read_lock();
+     int ok=1;
+@@ -1080,9 +1166,14 @@
+         size_t i=vma_index(at);
+         if (i==vma_count || vmas[i].start>at || vmas[i].kind==KIND_RESERVED) { ok=0; break; }
+         uint64_t n=(vmas[i].end<end ? vmas[i].end : end)-at;
+-        if (!backing_base) /* iOS: no view (pool()) */
+-            ok=pwrite(pool_fd,(const unsigned char *)data+(at-address),n,(off_t)(vmas[i].phys+(at-vmas[i].start)))==(ssize_t)n;
+-        else
++        if (!backing_base) {
++            const uint64_t off=vmas[i].phys+(at-vmas[i].start);
++            const unsigned char *src=(const unsigned char *)data+(at-address);
++#if BB_IOS_IDENTITY
++            if(!mini_label_write(off,src,n))
++#endif
++                ok=pwrite(pool_fd,src,n,(off_t)off)==(ssize_t)n;
++        } else
+             store_once(backing_base+vmas[i].phys+(at-vmas[i].start),(const unsigned char *)data+(at-address),n);
+         at+=n;
+     }
+--- a/src/runtime_pad.c
++++ b/src/runtime_pad.c
+@@ -44,6 +44,25 @@
+ #include <time.h>
+ #include <SDL3/SDL.h>
+ #include <sys/stat.h>
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#if TARGET_OS_IPHONE
++extern void bb_mini_pad_connect(uint32_t,const char *,unsigned,unsigned,int);
++extern int bb_mini_pad_map(uint32_t,int);
++static SDL_JoystickID active_mini_id;
++static unsigned mini_wait_release;
++static void mini_select(SDL_Gamepad *g) {
++    active_mini_id=g?SDL_GetGamepadID(g):0;
++    mini_wait_release=0;
++    bb_mini_pad_connect(active_mini_id,g?SDL_GetGamepadName(g):NULL,
++        g?SDL_GetGamepadVendor(g):0,g?SDL_GetGamepadProduct(g):0,g?(int)SDL_GetGamepadType(g):0);
++}
++#else
++#define mini_select(g) ((void)0)
++#endif
++#else
++#define mini_select(g) ((void)0)
++#endif
+ 
+ #define ERR_INVALID_ARG ((int32_t)0x80920001)
+ #define ERR_INVALID_HANDLE ((int32_t)0x80920003)
+@@ -235,7 +254,7 @@
+     static int on_preferred; static uint64_t last_scan;
+     if (!sdl_ready) sdl_ready = SDL_WasInit(SDL_INIT_GAMEPAD) ? 1 : SDL_InitSubSystem(SDL_INIT_GAMEPAD) ? 1 : -1;
+     if (sdl_ready<0) return NULL;
+-    if (gamepad && !SDL_GamepadConnected(gamepad)) { SDL_CloseGamepad(gamepad); gamepad=NULL; }
++    if (gamepad && !SDL_GamepadConnected(gamepad)) { SDL_CloseGamepad(gamepad); gamepad=NULL; mini_select(NULL); }
+     const char *want=preferred_gamepad();
+     const uint64_t now=now_us();
+     if (!gamepad || (want && !on_preferred && now-last_scan>1000000)) {
+@@ -247,6 +266,7 @@
+         if (pick>=0 && (!gamepad || SDL_GetGamepadID(gamepad)!=ids[pick])) {
+             if (gamepad) SDL_CloseGamepad(gamepad);
+             gamepad=SDL_OpenGamepad(ids[pick]);
++            mini_select(gamepad);
+             cal_reset(); /* a new pad has its own neutral */
+             on_preferred=want && gamepad && is_preferred(ids[pick],want);
+             if (gamepad) {
+@@ -525,7 +545,16 @@
+ static int pad_value(SDL_Gamepad *g, int input) {
+     int value=0;
+     for (int i=0;i<bindings[input].pad_count;++i) {
+-        const int b=bindings[input].pad[i];
++        int b=bindings[input].pad[i];
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++        if ((unsigned)b<=SDL_GAMEPAD_BUTTON_NORTH) {
++            b=bb_mini_pad_map(active_mini_id,b);
++            if (mini_wait_release & (1u<<b)) {
++                if (!SDL_GetGamepadButton(g,(SDL_GamepadButton)b))mini_wait_release&=~(1u<<b);
++                continue;
++            }
++        }
++#endif
+         const int v=b==PAD_LEFT_TRIGGER ? trigger(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_LEFT_TRIGGER))
+                   : b==PAD_RIGHT_TRIGGER ? trigger(SDL_GetGamepadAxis(g,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER))
+                   : SDL_GetGamepadButton(g,(SDL_GamepadButton)b) ? 255 : 0;
+@@ -1050,7 +1079,16 @@
+     int wheel_up=0, wheel_down=0;
+     bbgpu_mouse_take(&mouse_dx,&mouse_dy,&wheel_up,&wheel_down);
+     const int captured=bbgpu_mouse_captured();
+-    if (bbgpu_overlay_captures_input()) { apply_mouse_look(d,0,0,d->timestamp,0); return; } /* menu open: neutral input */
++    if (bbgpu_overlay_captures_input()) {
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++        // A button held as the test closes must be released before it can
++        // cause a dodge, consumable use, heal or menu confirmation.
++        mini_wait_release=0;
++        if(g)for(int i=0;i<4;i++)
++            if(SDL_GetGamepadButton(g,(SDL_GamepadButton)i))mini_wait_release|=1u<<i;
++#endif
++        apply_mouse_look(d,0,0,d->timestamp,0); return;
++    }
+     const bool *k=SDL_WasInit(SDL_INIT_VIDEO) ? SDL_GetKeyboardState(NULL) : NULL;
+     /* While the window holds the mouse, all its buttons; in a game menu (the mouse a pointer, app
+      * issue #18) the ones the pointer leaves alone: Middle and the side buttons (L1/R2 by default,
+@@ -1155,8 +1193,8 @@
+         if (!strncmp(token,"mdy=",4)) injected.mouse[1]=(float)atof(token+4);
+     }
+     fclose(f);
+-    printf("Runtime: pad file: buttons 0x%x sticks %d %d %d %d\n",injected.buttons,
+-           injected.stick[0],injected.stick[1],injected.stick[2],injected.stick[3]);
++    printf("Runtime: pad file: buttons 0x%x sticks %d %d %d %d at_us=%llu\n",injected.buttons,
++           injected.stick[0],injected.stick[1],injected.stick[2],injected.stick[3],(unsigned long long)now_us());
+ }
+ /* BB_PAD_RECORD=<file>: F9 starts and stops recording the pad state (gamepad or keyboard) with
+  * the time since F9; BB_PAD_REPLAY=<file> plays such a recording back, started by the token
+@@ -1212,6 +1250,7 @@
+             printf("Runtime: pad replay of %zu samples from %s\n",replay_count,path ? path : "(unset)");
+         }
+         replay_start=now_us();
++        printf("BB Mini: replay-us %llu\n",(unsigned long long)replay_start);
+         replay_next=0;
+     }
+     const uint32_t ms=(uint32_t)((now_us()-replay_start)/1000);
+--- a/src/runtime_sema.c
++++ b/src/runtime_sema.c
+@@ -10,7 +10,60 @@
+ #include <errno.h>
+ #include <time.h>
+ #define ERR(n) ((int32_t)(UINT32_C(0x80020000)|(n)))
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
++#if defined(__APPLE__) && (TARGET_OS_IPHONE || defined(BB_TEST_TIMINGS))
++#define BB_PRIVATE_WAITS 1
++#else
++#define BB_PRIVATE_WAITS 0
++#endif
++#if BB_PRIVATE_WAITS
++#include <stdatomic.h>
++// This backend is used only for infinite waits. Each sleeper owns one
++// private zero-count semaphore and never has two outstanding waits.
++// FIFO selection and token accounting stay inside the registry lock.
++#include <dispatch/dispatch.h>
++static pthread_key_t mini_queue_key;
++static pthread_once_t mini_queue_once=PTHREAD_ONCE_INIT;
++static int mini_queue_ready;
++static _Atomic unsigned mini_sema_mode;
++// Options are set before runtime startup and do not change mid-session.
++static int mini_trace_waits, mini_time_waits;
++static void mini_queue_release(void *p) {
++    if (p) dispatch_release((dispatch_semaphore_t)p);
++}
++static void mini_queue_key_init(void) {
++    mini_queue_ready=!pthread_key_create(&mini_queue_key,mini_queue_release);
++}
++static dispatch_semaphore_t mini_queue_get(void) {
++    pthread_once(&mini_queue_once,mini_queue_key_init);
++    if (!mini_queue_ready) return NULL;
++    dispatch_semaphore_t h=(dispatch_semaphore_t)pthread_getspecific(mini_queue_key);
++    if (!h) {
++        h=dispatch_semaphore_create(0);
++        if (h && pthread_setspecific(mini_queue_key,(void*)h)) {
++            dispatch_release(h);return NULL;
++        }
++    }
++    return h;
++}
++static void mini_sema_start(void) {
++    mini_trace_waits=getenv("BB_TRACE_SEMA")!=NULL;
++    mini_time_waits=(getenv("BB_LONG_FRAMES") || getenv("BB_WAIT_LOG") || getenv("BB_WAIT_STATS"));
++    const char *key=getenv("BB_MINI_SEMA");
++    unsigned v=key && key[0]>='1' && key[0]<='3' && !key[1]?(unsigned)(key[0]-'0'):0;
++    atomic_store_explicit(&mini_sema_mode,v,memory_order_relaxed);
++}
++static int mini_sema_on(unsigned mask) {
++    return (atomic_load_explicit(&mini_sema_mode,memory_order_relaxed)&mask)!=0;
++}
++
++#endif
+ typedef struct Waiter {
++#if BB_PRIVATE_WAITS
++    dispatch_semaphore_t direct;
++#endif
+     int32_t need, result;
+     int done;
+     pthread_cond_t event;
+@@ -26,10 +79,24 @@
+ } Sema;
+ static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+ static Sema *registry;
++#if BB_PRIVATE_WAITS
++static Sema *mini_map[128];
++#endif
+ static uint32_t next_id=1;
+ static size_t created, deleted, acquired, signaled, timed_out;
+ static Sema *find(uint32_t id) {
+-    for (Sema *s=registry;s;s=s->next) if (s->id==id) return s;
++#if BB_PRIVATE_WAITS
++    if (mini_sema_on(1)) {
++        Sema *match=mini_map[id%128u];
++        if (match && match->id==id) return match;
++    }
++#endif
++    for (Sema *s=registry;s;s=s->next) if (s->id==id) {
++#if BB_PRIVATE_WAITS
++        mini_map[id%128u]=s;
++#endif
++        return s;
++    }
+     return NULL;
+ }
+ static void host_check(int e) {
+@@ -48,8 +115,14 @@
+     if (!s) return ERR(12);
+     pthread_mutex_lock(&lock);
+     if (next_id==UINT32_MAX) { pthread_mutex_unlock(&lock); free(s); return ERR(28); }
++#if BB_PRIVATE_WAITS
++    if (next_id==1) mini_sema_start();
++#endif
+     s->id=next_id++; s->attr=attr; s->count=s->initial=initial; s->maximum=maximum;
+     s->next=registry; registry=s; *out=s->id; ++created;
++#if BB_PRIVATE_WAITS
++    mini_map[s->id%128u]=s;
++#endif
+     printf("Runtime: semaphore id=%u, attr=%u, initial=%d, max=%d\n",s->id,attr,initial,maximum);
+     pthread_mutex_unlock(&lock);
+     return 0;
+@@ -66,12 +139,33 @@
+     else {
+         /* Priority-ordered semaphores (attr 2) are served FIFO: there is no
+            PS4 priority scheduler, host threads run at equal priority. */
+-        if (getenv("BB_TRACE_SEMA")) fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
++#if BB_PRIVATE_WAITS
++        if (mini_trace_waits)
++#else
++        if (getenv("BB_TRACE_SEMA"))
++#endif
++            fprintf(stderr,"Runtime: blocking wait on semaphore %u (need %d, count %d)\n",id,need,s->count); /* deadlock diagnosis */
+         Waiter w={.need=need};
+-        host_check(bb_cond_init_monotonic(&w.event));
++#if BB_PRIVATE_WAITS
++        if (!timeout && mini_sema_on(2)) w.direct=mini_queue_get();
++        if (!w.direct)
++#endif
++            host_check(bb_cond_init_monotonic(&w.event));
+         Waiter **tail=&s->first;
+         while (*tail) tail=&(*tail)->next;
+-        *tail=&w; ++s->active;
++        *tail=&w;
++#if BB_PRIVATE_WAITS
++        if (w.direct) {
++            const uint64_t start=mini_time_waits ? runtime_wait_clock() : 0;
++            pthread_mutex_unlock(&lock);
++            // From here only the private Waiter lives on the stack. The
++            // registry and semaphore can be deleted before this returns.
++            if (dispatch_semaphore_wait(w.direct,DISPATCH_TIME_FOREVER)) abort();
++            if (mini_time_waits) runtime_wait_note(2,runtime_wait_clock()-start);
++            return w.result;
++        }
++#endif
++        ++s->active;
+         const uint64_t wait_start=runtime_wait_clock();
+         uint64_t deadline=timeout ? now_ns()+(uint64_t)*timeout*1000 : 0;
+         struct timespec end={.tv_sec=(time_t)(deadline/1000000000),.tv_nsec=(long)(deadline%1000000000)};
+@@ -98,6 +192,20 @@
+ }
+ static ABI int32_t sem_wait(uint32_t id,int32_t need,uint32_t *timeout) { return wait_count(id,need,timeout,1); }
+ static ABI int32_t sem_poll(uint32_t id,int32_t need) { return wait_count(id,need,NULL,0); }
++static void mini_sema_notify(Waiter *w) {
++#if BB_PRIVATE_WAITS
++    dispatch_semaphore_t signal=w->direct;
++    if (!signal) { host_check(pthread_cond_signal(&w->event));return; }
++    if (!w->result) ++acquired;
++    // Never access the waiter's stack again after publishing the result.
++    // The worker may exit and run its TLS destructor before signal returns.
++    dispatch_retain(signal);
++    dispatch_semaphore_signal(signal);
++    dispatch_release(signal);
++#else
++    host_check(pthread_cond_signal(&w->event));
++#endif
++}
+ static ABI int32_t sem_signal(uint32_t id,int32_t count) {
+     pthread_mutex_lock(&lock);
+     Sema *s=find(id);
+@@ -111,7 +219,7 @@
+             Waiter *w=*p;
+             if (w->need>s->count) { p=&w->next; continue; }
+             s->count-=w->need; *p=w->next; w->done=1;
+-            host_check(pthread_cond_signal(&w->event));
++            mini_sema_notify(w);
+         }
+     }
+     pthread_mutex_unlock(&lock);
+@@ -122,7 +230,7 @@
+     while (s->first) {
+         Waiter *w=s->first; s->first=w->next;
+         w->result=result; w->done=1; ++count;
+-        host_check(pthread_cond_signal(&w->event));
++        mini_sema_notify(w);
+     }
+     return count;
+ }
+@@ -146,6 +254,9 @@
+     while (*p && (*p)->id!=id) p=&(*p)->next;
+     if (!*p) { pthread_mutex_unlock(&lock); return ERR(3); }
+     Sema *s=*p; *p=s->next; s->deleted=1; ++deleted;
++#if BB_PRIVATE_WAITS
++    if (mini_map[id%128u]==s) mini_map[id%128u]=NULL;
++#endif
+     wake_all(s,ERR(13));
+     if (!s->active) free(s);
+     pthread_mutex_unlock(&lock);
+--- a/src/runtime_thread.c
++++ b/src/runtime_thread.c
+@@ -11,6 +11,9 @@
+ #include <string.h>
+ #ifndef _WIN32
+ #include <pthread.h>
++#if defined(__APPLE__)
++#include <pthread/qos.h>
++#endif
+ #include <sched.h>
+ #include <setjmp.h>
+ #include <errno.h>

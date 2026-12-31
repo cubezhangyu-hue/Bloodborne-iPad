@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.patch text eol=lf -whitespace
+*.png binary
+*.ttf binary
+# Preserve the exact upstream font license bytes, including line endings and spaces.
+mini/Typography/OFL.txt -text -whitespace
