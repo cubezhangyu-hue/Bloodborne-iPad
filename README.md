@@ -2,19 +2,27 @@
 
 # Bloodborne-iPad
 
-[English](README.en.md) · [Mac 编译与安装](docs/BUILD.zh-CN.md) · [Windows 指南](docs/WINDOWS.md) · [画质与实测](docs/PLAY.md) · [来源和许可](NOTICE.md)
+[English](README.en.md) · **[在电脑上下载源码 ZIP](https://github.com/cubezhangyu-hue/Bloodborne-iPad/archive/refs/heads/main.zip)** · [Mac 编译与安装](docs/BUILD.zh-CN.md) · [Windows 指南](docs/WINDOWS.md) · [画质与实测](docs/PLAY.md) · [来源和许可](NOTICE.md)
 
 一个非官方、实验性的《血源诅咒》iPadOS 离线适配项目。用 Apple 芯片 Mac 将自己持有的游戏程序静态重编译为 ARM64 模块，在 iPad 上用 Metal 渲染。含中文启动页、手柄位置校正、MetalFX 超分和可选插帧。基于 [bloodborne-ios](https://github.com/bloodborne-native/bloodborne-ios) 与 [bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime) 的工作。
 
 **本仓库只提供适配源码、构建脚本、测试和有许可的界面资源。** 请自行准备有权使用、可直接读取且已合并 1.09 更新的 PS4 版 **CUSA03023** 目录。没有提供游戏本体、密钥、官方图片、存档、预编译游戏模块或可直接安装的 IPA。其他版本暂未支持。
 
-## 一句话交给 Agent
+## 在电脑上开始
 
-将下面这句话复制给能操作本机终端的编程 Agent。
+### 一句话交给 Agent
 
-> 请在这台电脑上安装 https://github.com/cubezhangyu-hue/Bloodborne-iPad ，先读 AGENTS.md 并按系统完成自检和准备，只用我自备的游戏目录，Windows 如需编译就接入我指定的 Mac，签名和安装到 iPad 前先向我确认，禁止上传游戏、存档和凭据。
+在 Mac 或 Windows 电脑上打开能操作本机终端的编程 Agent，复制下面这句话给它。Agent 会自行下载源码，无需先下载 ZIP。
 
-Agent 会先把项目准备在电脑上。要运行游戏，还需要自己的文件、配置好开发签名的 Mac、兼容的 iPad 和手柄。请只在本机 Xcode 中登录 Apple 账号。
+```text
+请在这台电脑上安装 https://github.com/cubezhangyu-hue/Bloodborne-iPad ，先读 AGENTS.md 并按系统完成自检和准备，只用我自备的游戏目录，Windows 如需编译就接入我指定的 Mac，签名和安装到 iPad 前先向我确认，禁止上传游戏、存档和凭据。
+```
+
+### 手动下载
+
+在仓库首页点绿色 **Code → Download ZIP**，解压后打开含 `bb.py` 的文件夹。也可以用下方的 Git 命令获取源码。Windows 远程编译需要 Git 克隆。
+
+要安装到 iPad，请将 iPad 连接到负责签名的 Apple 芯片 Mac，在这台 Mac 上用 Xcode 完成编译和签名。请准备好自己的游戏目录和手柄，Apple 账号只在本机 Xcode 中登录。
 
 ## 选一条路线
 

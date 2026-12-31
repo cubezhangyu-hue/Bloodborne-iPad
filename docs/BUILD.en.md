@@ -34,7 +34,7 @@ Expect `arm64` from `uname -m`. If Metal is missing, add Metal Toolchain in Xcod
 
 ## 2. Get the source and dependencies
 
-Start in a normal directory outside cloud sync. Clone once.
+On your Mac, choose a directory outside cloud sync. Clone once if using Git. If you used **Code → Download ZIP** to [download the source](https://github.com/cubezhangyu-hue/Bloodborne-iPad/archive/refs/heads/main.zip), extract it, open Terminal in the folder containing `bb.py` and start with `python3 bb.py doctor`. For remote builds from Windows, clone with Git on both computers.
 
 ```sh
 git clone https://github.com/cubezhangyu-hue/Bloodborne-iPad.git

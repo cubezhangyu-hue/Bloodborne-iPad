@@ -2,19 +2,27 @@
 
 # Bloodborne-iPad
 
-[简体中文](README.md) · [Mac build and install](docs/BUILD.en.md) · [Windows](docs/WINDOWS.md) · [Settings and measurements](docs/PLAY.md) · [Credits and licenses](NOTICE.md)
+[简体中文](README.md) · **[Download source ZIP on your computer](https://github.com/cubezhangyu-hue/Bloodborne-iPad/archive/refs/heads/main.zip)** · [Mac build and install](docs/BUILD.en.md) · [Windows](docs/WINDOWS.md) · [Settings and measurements](docs/PLAY.md) · [Credits and licenses](NOTICE.md)
 
 An unofficial, experimental offline iPadOS compatibility project for Bloodborne. On an Apple silicon Mac, the tools statically recompile a program you supply into an ARM64 module. The app renders locally on iPad with Metal. It includes a Chinese launcher, controller position correction, MetalFX upscaling and optional frame interpolation. Built on [bloodborne-ios](https://github.com/bloodborne-native/bloodborne-ios) and [bloodborne-runtime](https://github.com/bloodborne-native/bloodborne-runtime).
 
 **This repository distributes adaptation source, build tools, tests and licensed interface resources.** Bring a lawfully obtained, readable PS4 **CUSA03023** folder with update **1.09** already merged. No game, keys, official artwork, saves, precompiled game modules or installable IPA are provided. Other editions are currently unsupported.
 
-## One sentence for a coding agent
+## Start on your computer
 
-Paste this into a coding agent that can work in a local terminal.
+### One sentence for a coding agent
 
-> Set up https://github.com/cubezhangyu-hue/Bloodborne-iPad on this computer following AGENTS.md, run the checks for my OS, use only my own game folder and my designated Mac for any Windows-initiated build, ask before signing or installing on iPad, and never upload my game, saves or credentials.
+Open a coding agent with local terminal access on your Mac or Windows PC. Paste this one-line request. The agent downloads the source for you.
 
-This prepares the project on your computer. Running it also requires your own files, a Mac configured for development signing, a compatible iPad and a controller. Sign in to your Apple account locally in Xcode.
+```text
+Set up https://github.com/cubezhangyu-hue/Bloodborne-iPad on this computer following AGENTS.md, run the checks for my OS, use only my own game folder and my designated Mac for any Windows-initiated build, ask before signing or installing on iPad, and never upload my game, saves or credentials.
+```
+
+### Manual download
+
+Select the green **Code → Download ZIP** on the repository page, extract the archive and open the folder containing `bb.py`. You can also clone with Git as shown below. Remote builds from Windows require Git clones.
+
+To install on iPad, connect it to the Apple silicon Mac that will build and sign your app with Xcode. Bring your own game folder and a controller. Sign in to your Apple account locally in Xcode.
 
 ## Choose a route
 

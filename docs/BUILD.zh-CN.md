@@ -34,7 +34,7 @@ xcrun --sdk iphoneos --find metal
 
 ## 2. 获取源码和依赖
 
-选择不在云同步目录内的普通工作目录。克隆命令只需要执行一次。
+在 Mac 上选择不受云同步的普通工作目录。使用 Git 时只需克隆一次。若已通过 **Code → Download ZIP** [下载源码](https://github.com/cubezhangyu-hue/Bloodborne-iPad/archive/refs/heads/main.zip)，解压后在含 `bb.py` 的目录打开终端，从 `python3 bb.py doctor` 开始执行。通过 Windows 远程编译时两端都要用 Git 克隆。
 
 ```sh
 git clone https://github.com/cubezhangyu-hue/Bloodborne-iPad.git
