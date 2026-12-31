@@ -24,6 +24,18 @@ def check_identifier(device):
         raise ValueError("Use the unique device identifier shown by xcrun devicectl list devices.")
 
 
+def free_profile_limit(stderr, data):
+    # Apple's recovery suggestion can include IDs of other installed apps.
+    # Classify locally and only show our own fixed, privacy-safe guidance.
+    try:
+        diagnostic = data.read_bytes() if data.is_file() else b""
+    except OSError:
+        diagnostic = b""
+    text = b" ".join((stderr or b"", diagnostic)).lower()
+    return (b"maximum number of installed apps using a free developer profile" in text
+            or b"maximum number of apps for free development profiles" in text)
+
+
 class Device:
     def __init__(self, device, bid, temp):
         check_identifier(device)
@@ -39,6 +51,11 @@ class Device:
         result = subprocess.run([*base,*params], stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, timeout=timeout+30)
         if result.returncode or not data.is_file():
+            if (a, b) == ("install", "app") and free_profile_limit(result.stderr, data):
+                raise RuntimeError(
+                    "iPad 的免费开发签名 App 名额已满。请保留已有应用和存档，有可用名额后重试首次安装。"
+                    " The iPad reached its free developer app limit. Keep existing apps and saves. "
+                    "Retry the first install when a slot is available.")
             raise RuntimeError(f"devicectl {a} {b} failed. Check pairing, unlock, developer mode and free space.")
         return json.loads(data.read_bytes())["result"]
 

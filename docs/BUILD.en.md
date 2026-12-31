@@ -113,6 +113,7 @@ python3 bb.py install --game "$GAME" --device "$DEVICE" --confirm -j 3
 
 | Situation | What to do |
 | --- | --- |
+| Free developer app limit | The iPad can refuse a new app even after a successful build and signing with sufficient storage. Keep existing apps and saves. When a slot is available, retry the first install in section 5. Omit `--resume` if the transfer never started |
 | Interrupted first transfer | Keep the same workspace, device, team and inputs. With gameplay closed, retry the command below. Only missing files can be added |
 | Unexpected files, partial files or failed verification | Stop and inspect the local source. Preserve the app and its data. Do not force an overwrite |
 | Existing app, re-signing or upgrade | Only first installs and matching interrupted transfers are supported. The installer refuses to replace the app. Save in-game, return to the title screen, back up the app's `user` folder via Finder → Files, then verify `user/savedata` and file sizes. Keep the original app and backup until you have a verified upgrade procedure |

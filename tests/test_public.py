@@ -114,6 +114,27 @@ class Controller(unittest.TestCase):
         with self.assertRaises(ValueError):
             device.check_identifier("--foo")
 
+    def test_signing_slot_diagnostic_never_shows_other_app_ids(self):
+        message = "Maximum number of installed apps using a free developer profile"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(device.subprocess, "run") as run:
+            dev = device.Device("0"*40, "test.app", Path(tmp))
+            for stderr, detail in ((message, ""), ("", message), ("", "Generic signing failure")):
+                def refused(command, **kwargs):
+                    path = Path(command[command.index("--json-output")+1])
+                    path.write_text(json.dumps({"error": {"description": detail + " private.app.id"}}))
+                    return Mock(returncode=1, stderr=(stderr + " private.app.id").encode())
+                run.side_effect = refused
+                with self.assertRaises(RuntimeError) as error:
+                    dev.call("install", "app", "Example.app")
+                text = str(error.exception)
+                self.assertNotIn("private.app.id", text)
+                if message in (stderr, detail):
+                    self.assertIn("free developer app limit", text)
+                    self.assertIn("名额已满", text)
+                else:
+                    self.assertIn("devicectl install app failed", text)
+            self.assertEqual(run.call_count, 3)
+
     def test_batches_resume_and_boot_last(self):
         sizes={"eboot.bin":1,"sce_sys/example":2,"dvdroot_ps4/other/item":2}
         batches = list(device.batches(sizes,{"sce_sys/example":2},budget=2))
