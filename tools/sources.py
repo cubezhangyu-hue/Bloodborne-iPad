@@ -121,7 +121,10 @@ def sync_sources(dest):
         src = ROOT / subdir
         for inp in src.rglob("*"):
             rel = inp.relative_to(ROOT)
-            if any(k.startswith((".", "build-", "__pycache__")) for k in rel.parts):
+            # Skip generated build directories, but keep scripts such as build-504.py.
+            if any(k.startswith((".", "__pycache__")) for k in rel.parts):
+                continue
+            if any(k.startswith("build-") for k in rel.parts[:-1]):
                 continue
             if inp.is_symlink():
                 raise ValueError(f"Unexpected source link {rel}")

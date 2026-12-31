@@ -191,6 +191,32 @@ class Controller(unittest.TestCase):
 
 
 class InstallationAndHandoff(unittest.TestCase):
+    def test_personal_build_scripts_reach_the_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            sources.sync_sources(work)
+            for name in ("prepare-game.py", "make-checks.py", "tune-game.py",
+                         "build-504.py", "build.sh"):
+                source = sources.ROOT / "mini" / name
+                staged = work / "mini" / name
+                self.assertTrue(staged.is_file(), name)
+                self.assertEqual(sources.sha(staged), sources.sha(source))
+
+    def test_sync_skips_build_directories_and_private_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "checkout"
+            work = Path(tmp).resolve() / "work"
+            for name in ("mini/build-504.py", "mini/build-device/Release/app",
+                         "mini/.env", "mini/.hidden/secret", "mini/__pycache__/data",
+                         "tests/nested/build-simulator/log", "tests/sample.o", "tests/cache.pyc"):
+                item = root / name
+                item.parent.mkdir(exist_ok=True, parents=True)
+                item.write_bytes(b"sample")
+            with patch.object(sources, "ROOT", root):
+                sources.sync_sources(work)
+            self.assertEqual([p.relative_to(work).as_posix() for p in work.rglob("*") if p.is_file()],
+                             ["mini/build-504.py"])
+
     def test_import_rejects_bad_digest_then_reuses_good_source(self):
         import hashlib
         from tools import portable
